@@ -47,7 +47,7 @@ function createBot(userId: string, b: { name: string; label?: string; descriptio
 function mayCreateAccount(email: string) {
   const e = email.trim().toLowerCase();
   if (!env.allowedEmails.length) return env.openSignup;
-  return env.allowedEmails.some((a) => (a.startsWith('@') ? e.endsWith(a) : e === a));
+  return env.allowedEmails.some((a) => a === '*' || (a.startsWith('@') ? e.endsWith(a) : e === a));
 }
 
 function findOrCreateUser(email: string, name?: string, preferId?: string) {
