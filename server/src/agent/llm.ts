@@ -20,6 +20,22 @@ function getProviders(): Provider[] {
   return providers;
 }
 
+/** Query the Neon AI Gateway /v1/models catalog for this branch. */
+export async function listGatewayModels(): Promise<{ configured: boolean; models?: any[]; error?: string }> {
+  if (!env.neonAiGatewayToken || !env.neonAiGatewayBaseUrl) {
+    return { configured: false, error: 'NEON_AI_GATEWAY_TOKEN or NEON_AI_GATEWAY_BASE_URL is not set' };
+  }
+  const url = `${env.neonAiGatewayBaseUrl.replace(/\/$/, '')}/v1/models`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${env.neonAiGatewayToken}` },
+  });
+  if (!res.ok) {
+    return { configured: true, error: `HTTP ${res.status}: ${await res.text()}` };
+  }
+  const body = (await res.json()) as { data?: any[] };
+  return { configured: true, models: body.data ?? [] };
+}
+
 /** Convert Responses-style tool schemas to OpenAI Chat Completions tool definitions. */
 export function toChatTools(tools: any[]): ChatCompletionTool[] {
   const out: ChatCompletionTool[] = [];

@@ -57,9 +57,9 @@ export function runInBotQueue<T>(botId: string, job: () => Promise<T>): Promise<
 
 export const isBotBusy = (botId: string) => queues.has(botId);
 
-function enqueueBotMessage(fromBotId: string, toBotId: string, text: string, depth: number) {
-  const from = getBotRow(fromBotId);
-  appendRow(toBotId, 'message', { type: 'message', role: 'user', text, from: { kind: 'bot', id: fromBotId, name: from.name } });
+async function enqueueBotMessage(fromBotId: string, toBotId: string, text: string, depth: number) {
+  const from = await getBotRow(fromBotId);
+  await appendRow(toBotId, 'message', { type: 'message', role: 'user', text, from: { kind: 'bot', id: fromBotId, name: from.name } });
   enqueue(toBotId, { type: 'bot', fromBotId, fromName: from.name, text, depth });
 }
 
@@ -96,7 +96,7 @@ function triggerItem(t: Trigger): any | null {
 // ---------- the turn ----------
 
 async function runTurn(botId: string, trigger: Trigger) {
-  const bot = getBotRow(botId);
+  const bot = await getBotRow(botId);
   if (!bot) return;
   const userId: string = bot.user_id;
   const ctrl = new AbortController();
@@ -104,11 +104,11 @@ async function runTurn(botId: string, trigger: Trigger) {
   let depth = trigger.type === 'bot' ? trigger.depth : 0;
 
   const ctx: ToolCtx = { userId, botId, enqueueBotMessage, depth };
-  setLive(botId, { isRunning: true, activity: { kind: 'thinking', since: now() }, awaiting: null, startedAt: now() });
+  await setLive(botId, { isRunning: true, activity: { kind: 'thinking', since: now() }, awaiting: null, startedAt: now() });
 
   try {
     // A new user message supersedes any pending approval: deny it.
-    const pendingRow = db.prepare('SELECT state FROM pending_turns WHERE bot_id=?').get(botId) as any;
+    const pendingRow = await db.queryOne<any>('SELECT state FROM pending_turns WHERE bot_id=?', [botId]);
     if (pendingRow && trigger.type !== 'resume') {
       const st = JSON.parse(pendingRow.state) as PendingState;
       await finishPending(ctx, st, 'denied-by-new-message');
@@ -121,7 +121,7 @@ async function runTurn(botId: string, trigger: Trigger) {
       if (paused) return;
     } else {
       const item = triggerItem(trigger);
-      if (item) appendHistory(botId, [item]);
+      if (item) await appendHistory(botId, [item]);
     }
 
     const tools = [
@@ -129,19 +129,31 @@ async function runTurn(botId: string, trigger: Trigger) {
       ...(await composioTools(userId)),
     ];
 
+    let nudges = 0;
     for (let step = 0; step < MAX_STEPS; step++) {
       if (ctrl.signal.aborted) throw new Error('interrupted');
       const result = await callModel(ctx, tools, ctrl.signal);
-      appendHistory(botId, result.output);
+      await appendHistory(botId, result.output);
       const calls = result.output.filter((o: any) => o.type === 'function_call');
-      if (!calls.length) break;
+      if (!calls.length) {
+        const msgText = String(result.output.find((o: any) => o.role === 'assistant')?.content ?? '').trim();
+        const looksIncomplete = (!msgText && step > 0) || (msgText.length < 300 && /\b(let me|i'll|i will|now i'll|going to)\b/i.test(msgText));
+        if (looksIncomplete && nudges < 3 && step < MAX_STEPS - 1) {
+          nudges++;
+          await appendHistory(botId, [{ role: 'user', content: 'Continue with the next tool call now. Do not stop to narrate.' }]);
+          continue;
+        }
+        break;
+      }
 
       const st: PendingState = {
-        calls: calls.map((c: any) => {
-          const act = activityFor(c.name);
-          const row = appendRow(botId, 'tool-call', { type: 'tool-call', callId: c.call_id, name: c.name, label: act.label, status: 'running', args: safeParse(c.arguments) } satisfies ToolCallBody);
-          return { call_id: c.call_id, name: c.name, arguments: c.arguments, rowSeq: row.seq };
-        }),
+        calls: await Promise.all(
+          calls.map(async (c: any) => {
+            const act = activityFor(c.name);
+            const row = await appendRow(botId, 'tool-call', { type: 'tool-call', callId: c.call_id, name: c.name, label: act.label, status: 'running', args: safeParse(c.arguments) } satisfies ToolCallBody);
+            return { call_id: c.call_id, name: c.name, arguments: c.arguments, rowSeq: row.seq };
+          }),
+        ),
         outputs: [],
         approvalId: '',
         depth,
@@ -152,13 +164,13 @@ async function runTurn(botId: string, trigger: Trigger) {
     }
   } catch (e: any) {
     const msg = ctrl.signal.aborted ? 'Stopped.' : `Something went wrong: ${e?.message ?? e}`;
-    appendRow(botId, 'notice', { type: 'notice', text: msg, tone: ctrl.signal.aborted ? 'info' : 'error' });
+    await appendRow(botId, 'notice', { type: 'notice', text: msg, tone: ctrl.signal.aborted ? 'info' : 'error' });
     if (!ctrl.signal.aborted) console.error('[agent]', e);
   } finally {
     aborts.delete(botId);
-    const stillPending = db.prepare('SELECT 1 FROM pending_turns WHERE bot_id=?').get(botId);
-    if (!stillPending) setLive(botId, { isRunning: false, activity: null, awaiting: null, startedAt: null });
-    emitBot(botId);
+    const stillPending = await db.queryOne('SELECT 1 FROM pending_turns WHERE bot_id=?', [botId]);
+    if (!stillPending) await setLive(botId, { isRunning: false, activity: null, awaiting: null, startedAt: null });
+    await emitBot(botId);
   }
 }
 
@@ -168,29 +180,33 @@ async function processCalls(ctx: ToolCtx, st: PendingState): Promise<boolean> {
   while (st.calls.length) {
     const c = st.calls[0];
     const args = safeParse(c.arguments) ?? {};
-    const row = getRow(botId, c.rowSeq);
+    const row = await getRow(botId, c.rowSeq);
     const body = (row?.body ?? {}) as ToolCallBody;
 
     // Was this call just approved/denied?
-    const ap = st.approvalId ? (db.prepare('SELECT * FROM approvals WHERE id=?').get(st.approvalId) as any) : null;
-    let decision = policyFor(userId, c.name, args).decision;
+    const ap = st.approvalId ? await db.queryOne<any>('SELECT * FROM approvals WHERE id=?', [st.approvalId]) : null;
+    let decision = (await policyFor(userId, c.name, args)).decision;
     if (ap && ap.call_id === c.call_id) {
       if (ap.status === 'pending') return true;
       decision = ap.status === 'denied' ? 'block' : 'allow';
       st.approvalId = '';
     } else if (decision === 'ask') {
-      const pol = policyFor(userId, c.name, args);
+      const pol = await policyFor(userId, c.name, args);
       const approvalId = newId('apr');
       const tk = pol.toolkit ? await toolkitInfo(pol.toolkit) : undefined;
-      const card = appendRow(botId, 'card', {
-        type: 'card', card: 'approval', approvalId, title: `Allow ${getBotRow(botId).name} to ${pol.title.split(': ')[1] ?? pol.title}?`,
+      const botRow = await getBotRow(botId);
+      const card = await appendRow(botId, 'card', {
+        type: 'card', card: 'approval', approvalId, title: `Allow ${botRow.name} to ${pol.title.split(': ')[1] ?? pol.title}?`,
         detail: describeArgs(args), tool: pol.key, toolkit: pol.toolkit, toolkitName: tk?.name, logo: tk?.logo, args, status: 'pending',
       });
-      db.prepare('INSERT INTO approvals(id,bot_id,row_seq,call_id,tool,status,created_at) VALUES (?,?,?,?,?,?,?)').run(approvalId, botId, card.seq, c.call_id, pol.key, 'pending', now());
-      updateRow(botId, c.rowSeq, { ...body, status: 'awaiting-approval' });
+      await db.execute('INSERT INTO approvals(id,bot_id,row_seq,call_id,tool,status,created_at) VALUES (?,?,?,?,?,?,?)', [approvalId, botId, card.seq, c.call_id, pol.key, 'pending', now()]);
+      await updateRow(botId, c.rowSeq, { ...body, status: 'awaiting-approval' });
       st.approvalId = approvalId;
-      db.prepare('INSERT OR REPLACE INTO pending_turns(bot_id,state) VALUES (?,?)').run(botId, JSON.stringify(st));
-      setLive(botId, { isRunning: false, activity: { kind: 'waiting_for_you', since: now() }, awaiting: { reason: humanizeSlug(pol.key), since: now() } });
+      await db.execute(
+        'INSERT INTO pending_turns(bot_id,state) VALUES (?,?) ON CONFLICT(bot_id) DO UPDATE SET state=excluded.state',
+        [botId, JSON.stringify(st)],
+      );
+      await setLive(botId, { isRunning: false, activity: { kind: 'waiting_for_you', since: now() }, awaiting: { reason: humanizeSlug(pol.key), since: now() } });
       hub.emit(userId, { type: 'tasks', botId });
       return true;
     }
@@ -198,19 +214,19 @@ async function processCalls(ctx: ToolCtx, st: PendingState): Promise<boolean> {
     let res: ToolResult;
     if (decision === 'block') {
       res = { output: 'The user declined this action. Do not retry it. Find another way, or tell the user what you could not do.', summary: 'Not allowed' };
-      updateRow(botId, c.rowSeq, { ...body, status: 'denied', summary: 'Not allowed' });
+      await updateRow(botId, c.rowSeq, { ...body, status: 'denied', summary: 'Not allowed' });
     } else {
       const act = activityFor(c.name);
-      const pol = policyFor(userId, c.name, args);
+      const pol = await policyFor(userId, c.name, args);
       const detail = c.name === 'send_to_bot' ? String(args.bot_name ?? '') : !toolMap.has(c.name) && pol.toolkit ? (await toolkitInfo(pol.toolkit))?.name ?? pol.toolkit : undefined;
-      setLive(botId, { isRunning: true, activity: { kind: c.name === 'send_to_bot' ? 'messaging_named' : act.kind, detail, since: now() }, awaiting: null });
+      await setLive(botId, { isRunning: true, activity: { kind: c.name === 'send_to_bot' ? 'messaging_named' : act.kind, detail, since: now() }, awaiting: null });
       try {
         const impl = toolMap.get(c.name);
         res = impl ? await impl.impl(args, { ...ctx, depth: st.depth }) : await runComposioTool(ctx, c.name, args);
-        updateRow(botId, c.rowSeq, { ...body, status: 'done', summary: res.summary });
+        await updateRow(botId, c.rowSeq, { ...body, status: 'done', summary: res.summary });
       } catch (e: any) {
         res = { output: `Tool error: ${e?.message ?? e}` };
-        updateRow(botId, c.rowSeq, { ...body, status: 'error', summary: String(e?.message ?? e).slice(0, 200) });
+        await updateRow(botId, c.rowSeq, { ...body, status: 'error', summary: String(e?.message ?? e).slice(0, 200) });
       }
     }
     const out: any = { type: 'function_call_output', call_id: c.call_id, output: res.output };
@@ -218,9 +234,9 @@ async function processCalls(ctx: ToolCtx, st: PendingState): Promise<boolean> {
     st.calls.shift();
   }
   // Batch complete: persist outputs (strip internal markers).
-  appendHistory(botId, st.outputs.map(({ __endTurn, ...o }: any) => o));
-  db.prepare('DELETE FROM pending_turns WHERE bot_id=?').run(botId);
-  setLive(botId, { isRunning: true, activity: { kind: 'thinking', since: now() }, awaiting: null });
+  await appendHistory(botId, st.outputs.map(({ __endTurn, ...o }: any) => o));
+  await db.execute('DELETE FROM pending_turns WHERE bot_id=?', [botId]);
+  await setLive(botId, { isRunning: true, activity: { kind: 'thinking', since: now() }, awaiting: null });
   return false;
 }
 
@@ -228,20 +244,20 @@ async function processCalls(ctx: ToolCtx, st: PendingState): Promise<boolean> {
 async function finishPending(ctx: ToolCtx, st: PendingState, _reason: string) {
   const { botId } = ctx;
   if (st.approvalId) {
-    const ap = db.prepare('SELECT * FROM approvals WHERE id=?').get(st.approvalId) as any;
+    const ap = await db.queryOne<any>('SELECT * FROM approvals WHERE id=?', [st.approvalId]);
     if (ap?.status === 'pending') {
-      db.prepare("UPDATE approvals SET status='expired', resolved_at=? WHERE id=?").run(now(), ap.id);
-      const card = getRow(botId, ap.row_seq);
-      if (card && card.body.type === 'card' && card.body.card === 'approval') updateRow(botId, ap.row_seq, { ...card.body, status: 'expired' });
+      await db.execute("UPDATE approvals SET status='expired', resolved_at=? WHERE id=?", [now(), ap.id]);
+      const card = await getRow(botId, ap.row_seq);
+      if (card && card.body.type === 'card' && card.body.card === 'approval') await updateRow(botId, ap.row_seq, { ...card.body, status: 'expired' });
     }
   }
   for (const c of st.calls) {
     st.outputs.push({ type: 'function_call_output', call_id: c.call_id, output: 'Skipped: the user sent a new message before approving this. Do not retry unless they ask.' });
-    const row = getRow(botId, c.rowSeq);
-    if (row) updateRow(botId, c.rowSeq, { ...(row.body as ToolCallBody), status: 'denied', summary: 'Skipped' });
+    const row = await getRow(botId, c.rowSeq);
+    if (row) await updateRow(botId, c.rowSeq, { ...(row.body as ToolCallBody), status: 'denied', summary: 'Skipped' });
   }
-  appendHistory(botId, st.outputs.map(({ __endTurn, ...o }: any) => o));
-  db.prepare('DELETE FROM pending_turns WHERE bot_id=?').run(botId);
+  await appendHistory(botId, st.outputs.map(({ __endTurn, ...o }: any) => o));
+  await db.execute('DELETE FROM pending_turns WHERE bot_id=?', [botId]);
 }
 
 // ---------- model call with streaming into a message row ----------
@@ -249,7 +265,8 @@ async function finishPending(ctx: ToolCtx, st: PendingState, _reason: string) {
 async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promise<{ output: any[] }> {
   const { botId, userId } = ctx;
   // Runs inside the bot's serial queue, so compaction can't race a turn.
-  const history = await maybeCompact(botId, loadHistory(botId)).catch(() => loadHistory(botId));
+  const rawHistory = await loadHistory(botId);
+  const history = await maybeCompact(botId, rawHistory).catch(() => rawHistory);
   // The model is only called when no approval is pending, so every orphaned call can be repaired.
   const messages = toChatMessages(await systemPrompt(userId, botId), pruneImages(repairHistory(history)));
   let chatTools = toChatTools(tools);
@@ -272,10 +289,10 @@ async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promi
   let promptTokens = 0;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
 
-  const flush = (streaming: boolean) => {
+  const flush = async (streaming: boolean) => {
     const b: MessageBody = { type: 'message', role: 'assistant', text, streaming };
-    if (msgSeq === null) msgSeq = appendRow(botId, 'message', b).seq;
-    else updateRow(botId, msgSeq, b);
+    if (msgSeq === null) msgSeq = (await appendRow(botId, 'message', b)).seq;
+    else await updateRow(botId, msgSeq, b);
     lastFlush = Date.now();
   };
 
@@ -285,9 +302,9 @@ async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promi
     if (!delta) continue;
 
     if (delta.content) {
-      if (msgSeq === null) setLive(botId, { activity: { kind: 'working', since: now() } });
+      if (msgSeq === null) await setLive(botId, { activity: { kind: 'working', since: now() } });
       text += delta.content;
-      if (msgSeq === null || Date.now() - lastFlush > 120) flush(true);
+      if (msgSeq === null || Date.now() - lastFlush > 120) await flush(true);
     }
 
     if (Array.isArray(delta.tool_calls)) {
@@ -303,10 +320,10 @@ async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promi
   }
 
   if (msgSeq !== null) {
-    updateRow(botId, msgSeq, { type: 'message', role: 'assistant', text, streaming: false });
-    db.prepare('UPDATE bots SET unread = unread + 1 WHERE id=?').run(botId);
+    await updateRow(botId, msgSeq, { type: 'message', role: 'assistant', text, streaming: false });
+    await db.execute('UPDATE bots SET unread = unread + 1 WHERE id=?', [botId]);
   }
-  if (promptTokens) noteUsage(botId, promptTokens, history.length);
+  if (promptTokens) await noteUsage(botId, promptTokens, history.length);
 
   const output: any[] = [];
   if (text) output.push({ role: 'assistant', content: text });
@@ -330,14 +347,19 @@ function describeArgs(args: any): string {
 }
 
 /** Resolve an approval card from the UI. */
-export function resolveApproval(userId: string, approvalId: string, decision: 'allow' | 'always' | 'deny') {
-  const ap = db.prepare('SELECT a.*, b.user_id FROM approvals a JOIN bots b ON b.id=a.bot_id WHERE a.id=?').get(approvalId) as any;
+export async function resolveApproval(userId: string, approvalId: string, decision: 'allow' | 'always' | 'deny') {
+  const ap = await db.queryOne<any>('SELECT a.*, b.user_id FROM approvals a JOIN bots b ON b.id=a.bot_id WHERE a.id=?', [approvalId]);
   if (!ap || ap.user_id !== userId) throw new Error('not found');
   if (ap.status !== 'pending') return;
   const status = decision === 'deny' ? 'denied' : decision === 'always' ? 'always' : 'allowed';
-  db.prepare('UPDATE approvals SET status=?, resolved_at=? WHERE id=?').run(status, now(), approvalId);
-  if (decision === 'always') db.prepare("INSERT OR REPLACE INTO policies(user_id,tool,mode) VALUES (?,?,'always_allow')").run(userId, ap.tool);
-  const card = getRow(ap.bot_id, ap.row_seq);
-  if (card && card.body.type === 'card' && card.body.card === 'approval') updateRow(ap.bot_id, ap.row_seq, { ...card.body, status });
+  await db.execute('UPDATE approvals SET status=?, resolved_at=? WHERE id=?', [status, now(), approvalId]);
+  if (decision === 'always') {
+    await db.execute(
+      "INSERT INTO policies(user_id,tool,mode) VALUES (?,?,'always_allow') ON CONFLICT(user_id,tool) DO UPDATE SET mode='always_allow'",
+      [userId, ap.tool],
+    );
+  }
+  const card = await getRow(ap.bot_id, ap.row_seq);
+  if (card && card.body.type === 'card' && card.body.card === 'approval') await updateRow(ap.bot_id, ap.row_seq, { ...card.body, status });
   enqueue(ap.bot_id, { type: 'resume' });
 }

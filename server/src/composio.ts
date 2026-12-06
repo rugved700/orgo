@@ -73,14 +73,17 @@ const sessionCache = new Map<string, any>();
 export async function sessionFor(userId: string): Promise<any> {
   const cached = sessionCache.get(userId);
   if (cached) return cached;
-  const row = db.prepare('SELECT session_id FROM composio_sessions WHERE user_id=?').get(userId) as any;
+  const row = await db.queryOne<any>('SELECT session_id FROM composio_sessions WHERE user_id=?', [userId]);
   let session: any;
   if (row) {
     try { session = await composio.use(row.session_id); } catch { session = null; }
   }
   if (!session) {
     session = await composio.create(userId, { manageConnections: false } as any);
-    db.prepare('INSERT OR REPLACE INTO composio_sessions(user_id, session_id) VALUES (?,?)').run(userId, session.sessionId);
+    await db.execute(
+      'INSERT INTO composio_sessions(user_id, session_id) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET session_id=excluded.session_id',
+      [userId, session.sessionId],
+    );
   }
   sessionCache.set(userId, session);
   return session;

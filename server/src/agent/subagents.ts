@@ -10,48 +10,50 @@ import { getLive } from '../store.js';
  */
 
 export function initSubagents() {
-  for (const col of ['parent_bot_id TEXT', 'hidden INTEGER NOT NULL DEFAULT 0']) {
-    try { db.exec(`ALTER TABLE bots ADD COLUMN ${col}`); } catch { /* exists */ }
-  }
+  // Columns `parent_bot_id` and `hidden` are initialized in db.ts (`initDb()`).
 }
 
-export function createSubagent(parentId: string, goal: string, label?: string) {
-  const p = db.prepare('SELECT * FROM bots WHERE id=?').get(parentId) as any;
+export async function createSubagent(parentId: string, goal: string, label?: string) {
+  const p = await db.queryOne<any>('SELECT * FROM bots WHERE id=?', [parentId]);
   if (!p) throw new Error('parent not found');
-  const active = (db.prepare('SELECT COUNT(*) n FROM bots WHERE parent_bot_id=? AND hidden=1').get(parentId) as any).n;
-  if (active >= 4) throw new Error('This Bot already has 4 subagents; stop one first.');
+  const activeRow = await db.queryOne<{ n: number }>('SELECT COUNT(*)::int AS n FROM bots WHERE parent_bot_id=? AND hidden=1', [parentId]);
+  if ((activeRow?.n ?? 0) >= 4) throw new Error('This Bot already has 4 subagents; stop one first.');
   const id = newId('sub');
   const name = `${p.name} · ${(label || goal).replace(/\s+/g, ' ').slice(0, 32)}`;
   const instructions =
     `You are a subagent of ${p.name}, working on one delegated goal:\n${goal}\n\n` +
     `Work independently with your own tools and computer. When you finish (or get blocked), call send_to_bot with bot_name "${p.name}" and a concise result, then stop. Do not message the user directly.` +
     (p.instructions ? `\n\nYour parent's standing instructions:\n${p.instructions}` : '');
-  db.prepare(
+  await db.execute(
     `INSERT INTO bots(id,user_id,name,label,description,instructions,avatar_shape,avatar_color,mode,is_primary,effort,parent_bot_id,hidden,created_at,updated_at)
      VALUES (?,?,?,?,?,?,?,?,?,0,?,?,1,?,?)`,
-  ).run(id, p.user_id, name, 'Subagent', `Subagent of ${p.name}`, instructions, p.avatar_shape, p.avatar_color, p.mode, p.effort, parentId, now(), now());
+    [id, p.user_id, name, 'Subagent', `Subagent of ${p.name}`, instructions, p.avatar_shape, p.avatar_color, p.mode, p.effort, parentId, now(), now()],
+  );
   return { id, name, parentName: p.name as string, userId: p.user_id as string };
 }
 
-export function listSubagents(parentId: string) {
-  return (db.prepare('SELECT id, name, created_at FROM bots WHERE parent_bot_id=? AND hidden=1 ORDER BY created_at').all(parentId) as any[]).map((s) => {
-    const last = db.prepare("SELECT body FROM rows WHERE bot_id=? AND kind='message' ORDER BY seq DESC LIMIT 1").get(s.id) as any;
-    const live = getLive(s.id);
-    return {
-      id: s.id,
-      name: s.name,
-      running: live.isRunning,
-      activity: live.activity?.kind ?? null,
-      lastMessage: last ? String(JSON.parse(last.body).text ?? '').slice(0, 300) : null,
-      startedAt: s.created_at,
-    };
-  });
+export async function listSubagents(parentId: string) {
+  const subs = await db.query<any>('SELECT id, name, created_at FROM bots WHERE parent_bot_id=? AND hidden=1 ORDER BY created_at', [parentId]);
+  return Promise.all(
+    subs.map(async (s) => {
+      const last = await db.queryOne<any>("SELECT body FROM rows WHERE bot_id=? AND kind='message' ORDER BY seq DESC LIMIT 1", [s.id]);
+      const live = getLive(s.id);
+      return {
+        id: s.id,
+        name: s.name,
+        running: live.isRunning,
+        activity: live.activity?.kind ?? null,
+        lastMessage: last ? String(JSON.parse(last.body).text ?? '').slice(0, 300) : null,
+        startedAt: s.created_at,
+      };
+    }),
+  );
 }
 
-export function deleteSubagent(parentId: string, subId: string) {
-  const s = db.prepare('SELECT user_id FROM bots WHERE id=? AND parent_bot_id=?').get(subId, parentId) as any;
+export async function deleteSubagent(parentId: string, subId: string): Promise<boolean> {
+  const s = await db.queryOne<any>('SELECT user_id FROM bots WHERE id=? AND parent_bot_id=?', [subId, parentId]);
   if (!s) return false;
-  db.prepare('DELETE FROM screens WHERE bot_id=?').run(subId);
-  db.prepare('DELETE FROM bots WHERE id=?').run(subId);
+  await db.execute('DELETE FROM screens WHERE bot_id=?', [subId]);
+  await db.execute('DELETE FROM bots WHERE id=?', [subId]);
   return true;
 }

@@ -126,7 +126,7 @@ const sameHost = (origin: string, host: string | undefined) => {
 export function attachVncRelay(server: Server) {
   const wss = new WebSocketServer({ noServer: true, handleProtocols: (protocols) => (protocols.has('binary') ? 'binary' : false) });
 
-  server.on('upgrade', (req: IncomingMessage, socket, head) => {
+  server.on('upgrade', async (req: IncomingMessage, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://x');
     const m = url.pathname.match(/^\/api\/bots\/([^/]+)\/screen$/);
     if (!m) return; // not ours
@@ -137,8 +137,8 @@ export function attachVncRelay(server: Server) {
       socket.destroy();
       return;
     }
-    const user = userFromCookieHeader(req.headers.cookie);
-    const bot = user ? (db.prepare('SELECT * FROM bots WHERE id=? AND user_id=?').get(m[1], user.id) as any) : null;
+    const user = await userFromCookieHeader(req.headers.cookie);
+    const bot = user ? await db.queryOne<any>('SELECT * FROM bots WHERE id=? AND user_id=?', [m[1], user.id]) : null;
     if (!user || !bot) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();

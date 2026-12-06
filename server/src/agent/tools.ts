@@ -61,8 +61,8 @@ async function onScreen<T>(ctx: ToolCtx, fn: (computerId: string, screenId: stri
   return fn(computerId, screenId);
 }
 
-function botByName(userId: string, name: string) {
-  return db.prepare('SELECT * FROM bots WHERE user_id=? AND lower(name)=lower(?)').get(userId, name.trim()) as any;
+async function botByName(userId: string, name: string) {
+  return db.queryOne<any>('SELECT * FROM bots WHERE user_id=? AND lower(name)=lower(?)', [userId, name.trim()]);
 }
 
 export const TOOLS: ToolDef[] = [
@@ -193,7 +193,7 @@ export const TOOLS: ToolDef[] = [
     activity: 'remembering',
     label: 'Saving notes',
     impl: async (a, ctx) => {
-      db.prepare('INSERT INTO memories(id,bot_id,text,created_at) VALUES (?,?,?,?)').run(newId('mem'), ctx.botId, String(a.text), now());
+      await db.execute('INSERT INTO memories(id,bot_id,text,created_at) VALUES (?,?,?,?)', [newId('mem'), ctx.botId, String(a.text), now()]);
       return { output: 'Saved to memory.', summary: 'Saved a memory' };
     },
   },
@@ -205,7 +205,7 @@ export const TOOLS: ToolDef[] = [
     label: 'Searching memory',
     impl: async (a, ctx) => {
       const words = String(a.query).toLowerCase().split(/\W+/).filter((w) => w.length > 2);
-      const all = db.prepare('SELECT text, created_at FROM memories WHERE bot_id=? ORDER BY created_at DESC').all(ctx.botId) as any[];
+      const all = await db.query<any>('SELECT text, created_at FROM memories WHERE bot_id=? ORDER BY created_at DESC', [ctx.botId]);
       const hits = all.filter((m) => !words.length || words.some((w) => m.text.toLowerCase().includes(w))).slice(0, 20);
       return { output: JSON.stringify(hits.map((h) => h.text)) };
     },
@@ -219,10 +219,10 @@ export const TOOLS: ToolDef[] = [
     impl: async (a, ctx) => {
       try { new Cron(a.schedule, { paused: true, timezone: a.timezone || 'UTC' }); } catch (e: any) { return { output: `Invalid schedule: ${e.message}` }; }
       const id = newId('rt');
-      db.prepare('INSERT INTO routines(id,bot_id,name,prompt,schedule,timezone,enabled,created_at) VALUES (?,?,?,?,?,?,1,?)').run(id, ctx.botId, a.name, a.prompt, a.schedule, a.timezone || 'UTC', now());
-      const r = toRoutine(db.prepare('SELECT * FROM routines WHERE id=?').get(id));
-      scheduleRoutine(r);
-      appendRow(ctx.botId, 'event', { type: 'event', event: 'routine-created', text: `Routine created: ${a.name} · ${describeCron(a.schedule)}`, ref: id });
+      await db.execute('INSERT INTO routines(id,bot_id,name,prompt,schedule,timezone,enabled,created_at) VALUES (?,?,?,?,?,?,1,?)', [id, ctx.botId, a.name, a.prompt, a.schedule, a.timezone || 'UTC', now()]);
+      const r = toRoutine(await db.queryOne<any>('SELECT * FROM routines WHERE id=?', [id]));
+      await scheduleRoutine(r);
+      await appendRow(ctx.botId, 'event', { type: 'event', event: 'routine-created', text: `Routine created: ${a.name} · ${describeCron(a.schedule)}`, ref: id });
       hub.emit(ctx.userId, { type: 'routines', botId: ctx.botId });
       return { output: JSON.stringify({ ok: true, routine: r }), summary: `Created routine ${a.name}` };
     },
@@ -246,7 +246,7 @@ export const TOOLS: ToolDef[] = [
       try { config = a.config_json ? JSON.parse(a.config_json) : {}; } catch { return { output: 'config_json must be a JSON object string.' }; }
       try {
         const r = await createEventRoutine(ctx.userId, ctx.botId, { name: a.name, prompt: a.prompt, trigger_slug: a.trigger_slug, config });
-        appendRow(ctx.botId, 'event', { type: 'event', event: 'routine-created', text: `Routine created: ${a.name} · ${describeEvent(`event:${String(a.trigger_slug).toUpperCase()}`)}`, ref: r.id });
+        await appendRow(ctx.botId, 'event', { type: 'event', event: 'routine-created', text: `Routine created: ${a.name} · ${describeEvent(`event:${String(a.trigger_slug).toUpperCase()}`)}`, ref: r.id });
         hub.emit(ctx.userId, { type: 'routines', botId: ctx.botId });
         return { output: JSON.stringify({ ok: true, routine_id: r.id }), summary: `Created event routine ${a.name}` };
       } catch (e: any) {
@@ -270,7 +270,7 @@ export const TOOLS: ToolDef[] = [
     label: 'Updating check-ins',
     impl: async (a, ctx) => {
       try {
-        const r = setCheckins(ctx.userId, { enabled: !!a.enabled, times: a.times, timezone: a.timezone });
+        const r = await setCheckins(ctx.userId, { enabled: !!a.enabled, times: a.times, timezone: a.timezone });
         return { output: JSON.stringify({ ok: true, ...r }), summary: r.enabled ? `Check-ins at ${r.times.join(', ')} ${r.timezone}` : 'Check-ins off' };
       } catch (e: any) {
         return { output: `Could not update check-ins: ${e?.message ?? e}` };
@@ -283,7 +283,7 @@ export const TOOLS: ToolDef[] = [
     parameters: obj({}),
     activity: 'working',
     label: 'Checking routines',
-    impl: async (_a, ctx) => ({ output: JSON.stringify(listRoutines(ctx.botId)) }),
+    impl: async (_a, ctx) => ({ output: JSON.stringify(await listRoutines(ctx.botId)) }),
   },
   {
     name: 'update_routine',
@@ -292,14 +292,14 @@ export const TOOLS: ToolDef[] = [
     activity: 'working',
     label: 'Updating a routine',
     impl: async (a, ctx) => {
-      const cur = db.prepare('SELECT * FROM routines WHERE id=? AND bot_id=?').get(a.routine_id, ctx.botId) as any;
+      const cur = await db.queryOne<any>('SELECT * FROM routines WHERE id=? AND bot_id=?', [a.routine_id, ctx.botId]);
       if (!cur) return { output: 'No such routine.' };
       const next = { ...cur, name: a.name ?? cur.name, prompt: a.prompt ?? cur.prompt, schedule: a.schedule ?? cur.schedule, timezone: a.timezone ?? cur.timezone, enabled: a.enabled === undefined ? cur.enabled : a.enabled ? 1 : 0 };
       try { new Cron(next.schedule, { paused: true, timezone: next.timezone }); } catch (e: any) { return { output: `Invalid schedule: ${e.message}` }; }
-      db.prepare('UPDATE routines SET name=?,prompt=?,schedule=?,timezone=?,enabled=? WHERE id=?').run(next.name, next.prompt, next.schedule, next.timezone, next.enabled, cur.id);
-      const r = toRoutine(db.prepare('SELECT * FROM routines WHERE id=?').get(cur.id));
-      r.enabled ? scheduleRoutine(r) : unscheduleRoutine(r.id);
-      appendRow(ctx.botId, 'event', { type: 'event', event: 'routine-updated', text: `Routine updated: ${r.name} · ${r.enabled ? r.description : 'Paused'}`, ref: r.id });
+      await db.execute('UPDATE routines SET name=?,prompt=?,schedule=?,timezone=?,enabled=? WHERE id=?', [next.name, next.prompt, next.schedule, next.timezone, next.enabled, cur.id]);
+      const r = toRoutine(await db.queryOne<any>('SELECT * FROM routines WHERE id=?', [cur.id]));
+      await (r.enabled ? scheduleRoutine(r) : unscheduleRoutine(r.id));
+      await appendRow(ctx.botId, 'event', { type: 'event', event: 'routine-updated', text: `Routine updated: ${r.name} · ${r.enabled ? r.description : 'Paused'}`, ref: r.id });
       hub.emit(ctx.userId, { type: 'routines', botId: ctx.botId });
       return { output: JSON.stringify({ ok: true, routine: r }) };
     },
@@ -311,9 +311,9 @@ export const TOOLS: ToolDef[] = [
     activity: 'working',
     label: 'Removing a routine',
     impl: async (a, ctx) => {
-      unscheduleRoutine(a.routine_id);
+      await unscheduleRoutine(a.routine_id);
       await deleteEventTrigger(a.routine_id);
-      db.prepare('DELETE FROM routines WHERE id=? AND bot_id=?').run(a.routine_id, ctx.botId);
+      await db.execute('DELETE FROM routines WHERE id=? AND bot_id=?', [a.routine_id, ctx.botId]);
       hub.emit(ctx.userId, { type: 'routines', botId: ctx.botId });
       return { output: 'Deleted.' };
     },
@@ -326,7 +326,7 @@ export const TOOLS: ToolDef[] = [
     label: 'Making a task',
     impl: async (a, ctx) => {
       const id = newId('task');
-      db.prepare("INSERT INTO tasks(id,bot_id,title,state,created_at,updated_at) VALUES (?,?,?,'working',?,?)").run(id, ctx.botId, a.title, now(), now());
+      await db.execute("INSERT INTO tasks(id,bot_id,title,state,created_at,updated_at) VALUES (?,?,?,'working',?,?)", [id, ctx.botId, a.title, now(), now()]);
       hub.emit(ctx.userId, { type: 'tasks', botId: ctx.botId });
       return { output: JSON.stringify({ task_id: id }) };
     },
@@ -338,7 +338,7 @@ export const TOOLS: ToolDef[] = [
     activity: 'working',
     label: 'Updating a task',
     impl: async (a, ctx) => {
-      db.prepare('UPDATE tasks SET state=?, note=COALESCE(?, note), updated_at=? WHERE id=? AND bot_id=?').run(a.state, a.note ?? null, now(), a.task_id, ctx.botId);
+      await db.execute('UPDATE tasks SET state=?, note=COALESCE(?, note), updated_at=? WHERE id=? AND bot_id=?', [a.state, a.note ?? null, now(), a.task_id, ctx.botId]);
       hub.emit(ctx.userId, { type: 'tasks', botId: ctx.botId });
       return { output: 'Updated.' };
     },
@@ -350,8 +350,11 @@ export const TOOLS: ToolDef[] = [
     activity: 'messaging_named',
     label: 'Messaging a Bot',
     impl: async (a, ctx) => {
-      const target = botByName(ctx.userId, a.bot_name);
-      if (!target) return { output: `No bot named "${a.bot_name}". Team: ${(db.prepare('SELECT name FROM bots WHERE user_id=?').all(ctx.userId) as any[]).map((b) => b.name).join(', ')}` };
+      const target = await botByName(ctx.userId, a.bot_name);
+      if (!target) {
+        const teamRows = await db.query<any>('SELECT name FROM bots WHERE user_id=?', [ctx.userId]);
+        return { output: `No bot named "${a.bot_name}". Team: ${teamRows.map((b) => b.name).join(', ')}` };
+      }
       if (target.id === ctx.botId) return { output: 'That is you.' };
       if (target.kind === 'room') return { output: `"${target.name}" is a group chat; use post_to_group instead.` };
       if (ctx.depth >= 3) return { output: 'Too many hops between bots; answer the user directly instead.' };
@@ -368,7 +371,7 @@ export const TOOLS: ToolDef[] = [
     impl: async (a, ctx) => {
       if (ctx.depth >= 2) return { output: 'Subagents cannot start more subagents. Do the work yourself.' };
       try {
-        const sub = createSubagent(ctx.botId, String(a.goal), a.label);
+        const sub = await createSubagent(ctx.botId, String(a.goal), a.label);
         ctx.enqueueBotMessage(ctx.botId, sub.id, String(a.goal), ctx.depth + 1);
         return { output: JSON.stringify({ ok: true, subagent_id: sub.id, name: sub.name, note: 'It will report back to you as a message. Continue with other work or end your turn.' }), summary: `Started ${sub.name}` };
       } catch (e: any) {
@@ -382,7 +385,7 @@ export const TOOLS: ToolDef[] = [
     parameters: obj({}),
     activity: 'working',
     label: 'Checking on helpers',
-    impl: async (_a, ctx) => ({ output: JSON.stringify(listSubagents(ctx.botId)) }),
+    impl: async (_a, ctx) => ({ output: JSON.stringify(await listSubagents(ctx.botId)) }),
   },
   {
     name: 'message_subagent',
@@ -391,7 +394,7 @@ export const TOOLS: ToolDef[] = [
     activity: 'messaging_named',
     label: 'Checking with a helper',
     impl: async (a, ctx) => {
-      const sub = db.prepare('SELECT id FROM bots WHERE id=? AND parent_bot_id=?').get(a.subagent_id, ctx.botId) as any;
+      const sub = await db.queryOne<any>('SELECT id FROM bots WHERE id=? AND parent_bot_id=?', [a.subagent_id, ctx.botId]);
       if (!sub) return { output: 'No such subagent.' };
       ctx.enqueueBotMessage(ctx.botId, sub.id, String(a.message), ctx.depth + 1);
       return { output: 'Sent.' };
@@ -406,7 +409,7 @@ export const TOOLS: ToolDef[] = [
     impl: async (a, ctx) => {
       const { interrupt } = await import('./loop.js');
       interrupt(String(a.subagent_id));
-      return { output: deleteSubagent(ctx.botId, String(a.subagent_id)) ? 'Stopped and removed.' : 'No such subagent.' };
+      return { output: (await deleteSubagent(ctx.botId, String(a.subagent_id))) ? 'Stopped and removed.' : 'No such subagent.' };
     },
   },
   {
@@ -419,12 +422,12 @@ export const TOOLS: ToolDef[] = [
       const ids: string[] = [];
       const missing: string[] = [];
       for (const n of (a.bot_names ?? []) as string[]) {
-        const b = botByName(ctx.userId, n);
+        const b = await botByName(ctx.userId, n);
         if (b && b.kind !== 'room') ids.push(b.id); else missing.push(n);
       }
       if (ids.length < 2) return { output: `A group needs at least 2 Bots. Not found: ${missing.join(', ') || 'none'}.` };
-      const id = createRoom(ctx.userId, String(a.name), [...new Set(ids)]);
-      appendRow(id, 'event', { type: 'event', event: 'bot-message', text: `Group created with ${(a.bot_names as string[]).filter((n) => !missing.includes(n)).join(', ')}` });
+      const id = await createRoom(ctx.userId, String(a.name), [...new Set(ids)]);
+      await appendRow(id, 'event', { type: 'event', event: 'bot-message', text: `Group created with ${(a.bot_names as string[]).filter((n) => !missing.includes(n)).join(', ')}` });
       return { output: JSON.stringify({ ok: true, group_id: id, missing }), summary: `Created group ${a.name}` };
     },
   },
@@ -435,7 +438,7 @@ export const TOOLS: ToolDef[] = [
     activity: 'messaging_named',
     label: 'Posting to the group',
     impl: async (a, ctx) => {
-      const out = postToRoom(ctx.botId, String(a.group_name), String(a.text));
+      const out = await postToRoom(ctx.botId, String(a.group_name), String(a.text));
       return { output: out, summary: `Posted to ${a.group_name}`, endTurn: out === 'Posted to the group.' };
     },
   },
@@ -446,7 +449,7 @@ export const TOOLS: ToolDef[] = [
     activity: 'waiting_for_you',
     label: 'Waiting on you',
     impl: async (a, ctx) => {
-      appendRow(ctx.botId, 'card', { type: 'card', card: 'question', question: a.question, options: (a.options ?? []).slice(0, 6), status: 'pending' });
+      await appendRow(ctx.botId, 'card', { type: 'card', card: 'question', question: a.question, options: (a.options ?? []).slice(0, 6), status: 'pending' });
       return { output: 'Question shown to the user. Stop here and wait for their answer.', endTurn: true };
     },
   },
@@ -459,7 +462,7 @@ export const TOOLS: ToolDef[] = [
     impl: async (a, ctx) => {
       const info = await toolkitInfo(String(a.toolkit).toLowerCase());
       if (!info) return { output: `Unknown toolkit "${a.toolkit}". Use COMPOSIO_SEARCH_TOOLS to find the right toolkit slug.` };
-      appendRow(ctx.botId, 'card', { type: 'card', card: 'connect', toolkit: info.slug, toolkitName: info.name, logo: info.logo, reason: a.reason, status: 'pending' });
+      await appendRow(ctx.botId, 'card', { type: 'card', card: 'connect', toolkit: info.slug, toolkitName: info.name, logo: info.logo, reason: a.reason, status: 'pending' });
       return { output: `Asked the user to connect ${info.name}. Stop here; you'll be told when it's connected.`, endTurn: true };
     },
   },
@@ -478,7 +481,7 @@ export type Decision = 'allow' | 'ask' | 'block';
 /** Composio meta tools that only discover tools. Others (remote workbench/bash, proxy calls) can run any action. */
 const DISCOVERY_META_TOOLS = new Set(['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS']);
 
-export function policyFor(userId: string, toolName: string, args: any): { decision: Decision; key: string; toolkit?: string; title: string } {
+export async function policyFor(userId: string, toolName: string, args: any): Promise<{ decision: Decision; key: string; toolkit?: string; title: string }> {
   if (toolMap.has(toolName) || DISCOVERY_META_TOOLS.has(toolName)) return { decision: 'allow', key: toolName, title: toolName };
   let slugs = innerToolSlugs(toolName, args);
   // Fail closed: a meta tool we can't see inside (or a batch we can't parse) is gated under its own name.
@@ -486,7 +489,7 @@ export function policyFor(userId: string, toolName: string, args: any): { decisi
   let decision: Decision = 'allow';
   let key = slugs[0];
   for (const slug of slugs) {
-    const p = db.prepare('SELECT mode FROM policies WHERE user_id=? AND tool=?').get(userId, slug) as any;
+    const p = await db.queryOne<any>('SELECT mode FROM policies WHERE user_id=? AND tool=?', [userId, slug]);
     const mode = p?.mode ?? (isReadOnlySlug(slug) ? 'always_allow' : 'needs_approval');
     if (mode === 'blocked') return { decision: 'block', key: slug, title: humanizeSlug(slug) };
     if (mode === 'needs_approval') { decision = 'ask'; key = slug; }
@@ -516,6 +519,6 @@ export function activityFor(name: string): { kind: ActivityKind; label: string }
   return { kind: 'connecting_service', label: 'Using a connected app' };
 }
 
-export function getBotName(botId: string) {
-  return getBotRow(botId)?.name ?? 'Bot';
+export async function getBotName(botId: string) {
+  return (await getBotRow(botId))?.name ?? 'Bot';
 }

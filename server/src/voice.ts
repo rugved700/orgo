@@ -70,9 +70,9 @@ function settingsOf(bot: any) {
 
 // ---------- helpers ----------
 
-function ownBot(userId: string, botId: string | undefined) {
+async function ownBot(userId: string, botId: string | undefined) {
   if (!botId) return null;
-  const b = getBotRow(botId);
+  const b = await getBotRow(botId);
   return b && b.user_id === userId ? b : null;
 }
 
@@ -90,9 +90,9 @@ function messageText(body: RowBody): { role: 'user' | 'assistant'; text: string;
 }
 
 /** Recent messages in the bot's current conversation, oldest first. */
-function recentMessages(botId: string, count: number) {
-  const b = getBotRow(botId);
-  const rows = db.prepare("SELECT seq, body, created_at FROM rows WHERE bot_id=? AND generation=? AND kind IN ('message','event','card') ORDER BY seq DESC LIMIT ?").all(botId, b.generation, count * 2) as any[];
+async function recentMessages(botId: string, count: number) {
+  const b = await getBotRow(botId);
+  const rows = await db.query<any>("SELECT seq, body, created_at FROM rows WHERE bot_id=? AND generation=? AND kind IN ('message','event','card') ORDER BY seq DESC LIMIT ?", [botId, b.generation, count * 2]);
   const out: { seq: number; at: number; who: string; text: string }[] = [];
   for (const r of rows) {
     const body = JSON.parse(r.body) as RowBody;
@@ -111,10 +111,11 @@ const ago = (t: number) => {
 };
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
-function activitySnapshot(botId: string) {
+async function activitySnapshot(botId: string) {
   const live = getLive(botId);
-  const tasks = listTasks(botId).filter((t) => t.state !== 'done').slice(0, 6);
-  const pending = (db.prepare("SELECT body FROM rows WHERE bot_id=? AND generation=? AND kind='card' ORDER BY seq DESC LIMIT 20").all(botId, getBotRow(botId).generation) as any[])
+  const tasks = (await listTasks(botId)).filter((t) => t.state !== 'done').slice(0, 6);
+  const bot = await getBotRow(botId);
+  const pending = (await db.query<any>("SELECT body FROM rows WHERE bot_id=? AND generation=? AND kind='card' ORDER BY seq DESC LIMIT 20", [botId, bot.generation]))
     .map((r) => JSON.parse(r.body)).filter((b: any) => b.status === 'pending');
   const lines: string[] = [];
   if (live.awaiting) lines.push(`Paused, waiting for the user: ${live.awaiting.reason} (since ${ago(live.awaiting.since)}).`);
@@ -122,7 +123,7 @@ function activitySnapshot(botId: string) {
   else lines.push('Idle: not working on anything right now.');
   if (tasks.length) lines.push(`Open tasks:\n${tasks.map((t) => `- ${t.title} [${t.state === 'needs_input' ? 'needs input' : 'in progress'}]${t.note ? `: ${clip(t.note, 120)}` : ''}`).join('\n')}`);
   if (pending.length) lines.push(`Waiting on the user in chat:\n${pending.map((b: any) => `- ${b.card === 'approval' ? b.title : b.card === 'question' ? b.question : b.card === 'connect' ? `Connect ${b.toolkitName}` : 'A draft to review'}`).join('\n')}`);
-  const comp = computerState(getBotRow(botId).user_id);
+  const comp = await computerState(bot.user_id);
   lines.push(`Computer: ${comp.status === 'running' ? 'awake' : comp.status === 'absent' ? 'not set up yet' : comp.status}.`);
   return lines.join('\n');
 }
@@ -165,12 +166,13 @@ export const VOICE_TOOLS = [
   },
 ];
 
-function voiceInstructions(userId: string, bot: any, language: string): string {
-  const user = db.prepare('SELECT name, email FROM users WHERE id=?').get(userId) as any;
+async function voiceInstructions(userId: string, bot: any, language: string): Promise<string> {
+  const user = await db.queryOne<any>('SELECT name, email FROM users WHERE id=?', [userId]);
   const firstName = String(user?.name ?? '').split(/\s+/)[0] || 'the user';
-  const memories = (db.prepare('SELECT text FROM memories WHERE bot_id=? ORDER BY created_at DESC LIMIT 12').all(bot.id) as any[]).map((m) => `- ${clip(m.text, 200)}`).join('\n');
-  const routines = listRoutines(bot.id).filter((r) => r.enabled).slice(0, 6).map((r) => `- ${r.name}: ${r.description}`).join('\n');
-  const recent = recentMessages(bot.id, 14).map((m) => `[${ago(m.at)}] ${m.who}: ${clip(m.text.replace(/\s+/g, ' '), 400)}`).join('\n');
+  const memories = (await db.query<any>('SELECT text FROM memories WHERE bot_id=? ORDER BY created_at DESC LIMIT 12', [bot.id])).map((m) => `- ${clip(m.text, 200)}`).join('\n');
+  const routines = (await listRoutines(bot.id)).filter((r) => r.enabled).slice(0, 6).map((r) => `- ${r.name}: ${r.description}`).join('\n');
+  const recent = (await recentMessages(bot.id, 14)).map((m) => `[${ago(m.at)}] ${m.who}: ${clip(m.text.replace(/\s+/g, ' '), 400)}`).join('\n');
+  const snapshot = await activitySnapshot(bot.id);
   const lang = language !== 'auto' ? langName(language) : null;
 
   return `# Who you are
@@ -214,7 +216,7 @@ Only report a task as done once its result has actually come back. If you handed
 - Current time: ${new Date().toUTCString()}
 - ${firstName}'s full name: ${user?.name ?? 'unknown'}${user?.email ? ` <${user.email}>` : ''}
 - What you're doing right now:
-${activitySnapshot(bot.id).split('\n').map((l) => `  ${l}`).join('\n')}
+${snapshot.split('\n').map((l) => `  ${l}`).join('\n')}
 ${routines ? `\n## Your routines\n${routines}\n` : ''}${memories ? `\n## What you remember about ${firstName}\n${memories}\n` : ''}${bot.instructions ? `\n## Instructions ${firstName} gave you\n${clip(bot.instructions, 2000)}\n` : ''}
 ## Recent text chat (oldest first)
 ${recent || '(no messages yet)'}`;
@@ -240,7 +242,7 @@ voiceApi.post('/session', async (c) => {
   if (!env.xaiKey) return c.json({ error: 'Voice calls require XAI_API_KEY (not configured)' }, 503);
   const user = c.get('user');
   const { botId } = await c.req.json<{ botId: string }>().catch(() => ({ botId: '' }));
-  const bot = ownBot(user.id, botId);
+  const bot = await ownBot(user.id, botId);
   if (!bot) return c.json({ error: 'not found' }, 404);
   const s = settingsOf(bot);
 
@@ -257,7 +259,7 @@ voiceApi.post('/session', async (c) => {
   }
   const secret = (await r.json()) as { value: string; expires_at: number };
 
-  const instructions = voiceInstructions(user.id, bot, s.language);
+  const instructions = await voiceInstructions(user.id, bot, s.language);
   const session: Record<string, unknown> = {
     voice: s.voice,
     instructions,
@@ -273,9 +275,9 @@ voiceApi.post('/session', async (c) => {
   };
 
   const callId = newId('call');
-  const startRow = appendRow(bot.id, 'event', callEvent(`Voice call with ${bot.name} started`, { id: callId, phase: 'started' }));
+  const startRow = await appendRow(bot.id, 'event', callEvent(`Voice call with ${bot.name} started`, { id: callId, phase: 'started' }));
   calls.set(callId, { id: callId, botId: bot.id, userId: user.id, startedAt: now(), startSeq: startRow.seq, tasks: [] });
-  emitBot(bot.id);
+  await emitBot(bot.id);
 
   return c.json({
     callId,
@@ -296,7 +298,7 @@ voiceApi.post('/session', async (c) => {
 voiceApi.post('/tool', async (c) => {
   const user = c.get('user');
   const { botId, callId, name, args } = await c.req.json<{ botId: string; callId?: string; name: string; args?: any }>();
-  const bot = ownBot(user.id, botId);
+  const bot = await ownBot(user.id, botId);
   if (!bot) return c.json({ error: 'not found' }, 404);
   const a = args && typeof args === 'object' ? args : {};
   const call = callId ? calls.get(callId) : undefined;
@@ -306,17 +308,18 @@ voiceApi.post('/tool', async (c) => {
       const request = String(a.request ?? '').trim();
       if (!request) return c.json({ output: 'Error: request is empty. Ask the user what they want done.' });
       const from: MessageBody['from'] = { kind: 'voice', id: callId ?? 'call', name: 'Voice call' };
-      const row = appendRow(bot.id, 'message', { type: 'message', role: 'user', text: request, from });
+      const row = await appendRow(bot.id, 'message', { type: 'message', role: 'user', text: request, from });
+      const uRow = await db.queryOne<any>('SELECT name FROM users WHERE id=?', [user.id]);
       enqueue(bot.id, {
         type: 'user',
-        text: `[Voice call: ${String((db.prepare('SELECT name FROM users WHERE id=?').get(user.id) as any)?.name ?? 'the user').split(/\s+/)[0]} asked for this on a live voice call with you. Do the work, then reply in plain, short text with the outcome. Your reply is read aloud on the call, so lead with the answer and skip markdown, links and IDs unless asked.]\n${request}`,
+        text: `[Voice call: ${String(uRow?.name ?? 'the user').split(/\s+/)[0]} asked for this on a live voice call with you. Do the work, then reply in plain, short text with the outcome. Your reply is read aloud on the call, so lead with the answer and skip markdown, links and IDs unless asked.]\n${request}`,
       });
       call?.tasks.push(clip(request, 200));
       return c.json({ output: 'Handed off. You are working on it now; the result will arrive as a [task_result] note. Tell the user briefly that you are on it (unless you already did), then wait.', taskSeq: row.seq });
     }
     case 'read_recent_chat': {
       const count = Math.min(30, Math.max(1, Number(a.count) || 10));
-      const msgs = recentMessages(bot.id, count);
+      const msgs = await recentMessages(bot.id, count);
       return c.json({ output: msgs.length ? msgs.map((m) => `[${ago(m.at)}] ${m.who}: ${clip(m.text, 800)}`).join('\n') : 'No messages yet.' });
     }
     case 'search_chat_history': {
@@ -324,11 +327,11 @@ voiceApi.post('/tool', async (c) => {
       if (!q) return c.json({ output: 'Error: query is empty.' });
       const scope = ['this_chat', 'earlier', 'everything'].includes(a.scope) ? a.scope : 'this_chat';
       const like = `%${q.replace(/[%_]/g, (m) => `\\${m}`)}%`;
-      const rows = (scope === 'everything'
-        ? db.prepare("SELECT r.*, b.name bot_name FROM rows r JOIN bots b ON b.id=r.bot_id WHERE b.user_id=? AND r.kind IN ('message','event') AND r.body LIKE ? ESCAPE '\\' ORDER BY r.created_at DESC LIMIT 40").all(user.id, like)
+      const rows = scope === 'everything'
+        ? await db.query<any>("SELECT r.*, b.name AS bot_name FROM rows r JOIN bots b ON b.id=r.bot_id WHERE b.user_id=? AND r.kind IN ('message','event') AND r.body ILIKE ? ESCAPE '\\' ORDER BY r.created_at DESC LIMIT 40", [user.id, like])
         : scope === 'earlier'
-          ? db.prepare("SELECT r.*, ? bot_name FROM rows r WHERE r.bot_id=? AND r.generation<? AND r.kind IN ('message','event') AND r.body LIKE ? ESCAPE '\\' ORDER BY r.created_at DESC LIMIT 40").all(bot.name, bot.id, bot.generation, like)
-          : db.prepare("SELECT r.*, ? bot_name FROM rows r WHERE r.bot_id=? AND r.generation=? AND r.kind IN ('message','event') AND r.body LIKE ? ESCAPE '\\' ORDER BY r.created_at DESC LIMIT 40").all(bot.name, bot.id, bot.generation, like)) as any[];
+          ? await db.query<any>("SELECT r.*, ? AS bot_name FROM rows r WHERE r.bot_id=? AND r.generation<? AND r.kind IN ('message','event') AND r.body ILIKE ? ESCAPE '\\' ORDER BY r.created_at DESC LIMIT 40", [bot.name, bot.id, bot.generation, like])
+          : await db.query<any>("SELECT r.*, ? AS bot_name FROM rows r WHERE r.bot_id=? AND r.generation=? AND r.kind IN ('message','event') AND r.body ILIKE ? ESCAPE '\\' ORDER BY r.created_at DESC LIMIT 40", [bot.name, bot.id, bot.generation, like]);
       const hits: string[] = [];
       const ql = q.toLowerCase();
       for (const r of rows) {
@@ -349,7 +352,7 @@ voiceApi.post('/tool', async (c) => {
       return c.json({ output: hits.length ? hits.join('\n') : `No matches for "${q}".` });
     }
     case 'check_progress':
-      return c.json({ output: activitySnapshot(bot.id) });
+      return c.json({ output: await activitySnapshot(bot.id) });
     case 'hang_up':
       return c.json({ output: 'Hanging up after your goodbye.' });
     default:
@@ -370,7 +373,7 @@ async function summarizeCall(botName: string, transcript: { role: string; text: 
 voiceApi.post('/end', async (c) => {
   const user = c.get('user');
   const { botId, callId, transcript, error } = await c.req.json<{ botId: string; callId: string; transcript?: { role: string; text: string }[]; error?: string }>();
-  const bot = ownBot(user.id, botId);
+  const bot = await ownBot(user.id, botId);
   if (!bot) return c.json({ error: 'not found' }, 404);
   const call = calls.get(callId);
   if (!call || call.botId !== bot.id) return c.json({ ok: true, duplicate: true });
@@ -383,12 +386,12 @@ voiceApi.post('/end', async (c) => {
     .map((t) => ({ role: t.role as 'user' | 'assistant', text: clip(t.text.trim(), 2000) }));
   const base = error ? `Voice call ended · ${fmtDuration(durationMs)} · ${clip(error, 120)}` : `Voice call ended · ${fmtDuration(durationMs)}`;
   const record: VoiceCallRecord = { id: callId, phase: 'ended', durationMs, transcript: lines, tasks: call.tasks };
-  const row = appendRow(bot.id, 'event', callEvent(base, record));
-  emitBot(bot.id);
+  const row = await appendRow(bot.id, 'event', callEvent(base, record));
+  await emitBot(bot.id);
 
   // Summarise in the background and rewrite the row.
   summarizeCall(bot.name, lines, call.tasks)
-    .then((summary) => { if (summary) updateRow(bot.id, row.seq, callEvent(`${base}. ${summary}`, { ...record, summary })); })
+    .then((summary) => { if (summary) return updateRow(bot.id, row.seq, callEvent(`${base}. ${summary}`, { ...record, summary })); })
     .catch((e) => console.warn('[voice] call summary failed:', e?.message));
   return c.json({ ok: true, seq: row.seq });
 });
@@ -398,7 +401,7 @@ setInterval(() => {
   for (const call of calls.values()) {
     if (now() - call.startedAt < 2 * 3600_000) continue;
     calls.delete(call.id);
-    appendRow(call.botId, 'event', callEvent('Voice call ended', { id: call.id, phase: 'ended', tasks: call.tasks }));
+    void appendRow(call.botId, 'event', callEvent('Voice call ended', { id: call.id, phase: 'ended', tasks: call.tasks }));
   }
 }, 10 * 60_000).unref();
 
@@ -408,7 +411,7 @@ voiceApi.post('/preview', async (c) => {
   if (!env.xaiKey) return c.json({ error: 'Voice preview requires XAI_API_KEY (not configured)' }, 503);
   const user = c.get('user');
   const p = await c.req.json<{ botId?: string; voice?: string; speed?: number; language?: string; text?: string; codec?: 'mp3' | 'pcm' }>().catch(() => ({} as any));
-  const bot = ownBot(user.id, p.botId);
+  const bot = await ownBot(user.id, p.botId);
   const s = bot ? settingsOf(bot) : { voice: 'luna', speed: 1, language: 'auto' };
   const voice = String(p.voice || s.voice).slice(0, 80);
   const language = p.language && langName(p.language) ? p.language : s.language;

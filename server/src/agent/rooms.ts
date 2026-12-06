@@ -14,41 +14,45 @@ import { appendRow } from '../store.js';
 const MAX_RESPONDERS = 3;
 
 export function initRooms() {
-  for (const col of ["kind TEXT NOT NULL DEFAULT 'agent'", 'members TEXT']) {
-    try { db.exec(`ALTER TABLE bots ADD COLUMN ${col}`); } catch { /* exists */ }
-  }
+  // Columns `kind` and `members` are initialized in db.ts (`initDb()`).
 }
 
-export const isRoom = (botId: string) => (db.prepare('SELECT kind FROM bots WHERE id=?').get(botId) as any)?.kind === 'room';
+export async function isRoom(botId: string): Promise<boolean> {
+  return (await db.queryOne<any>('SELECT kind FROM bots WHERE id=?', [botId]))?.kind === 'room';
+}
 
-export function roomMembers(roomId: string): { id: string; name: string }[] {
-  const r = db.prepare('SELECT members FROM bots WHERE id=?').get(roomId) as any;
+export async function roomMembers(roomId: string): Promise<{ id: string; name: string }[]> {
+  const r = await db.queryOne<any>('SELECT members FROM bots WHERE id=?', [roomId]);
   const ids: string[] = r?.members ? JSON.parse(r.members) : [];
-  return ids.map((id) => db.prepare('SELECT id, name FROM bots WHERE id=?').get(id) as any).filter(Boolean);
+  if (!ids.length) return [];
+  const rows = await db.query<any>(`SELECT id, name FROM bots WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
 }
 
-export function createRoom(userId: string, name: string, memberIds: string[]) {
+export async function createRoom(userId: string, name: string, memberIds: string[]): Promise<string> {
   const id = newId('room');
-  db.prepare(
+  await db.execute(
     `INSERT INTO bots(id,user_id,name,label,description,avatar_shape,avatar_color,kind,members,created_at,updated_at)
      VALUES (?,?,?,?,?,?,?,'room',?,?,?)`,
-  ).run(id, userId, name.slice(0, 60), 'Group', `Group chat with ${memberIds.length} Bots`, 'cloud', 'gray', JSON.stringify(memberIds), now(), now());
+    [id, userId, name.slice(0, 60), 'Group', `Group chat with ${memberIds.length} Bots`, 'cloud', 'gray', JSON.stringify(memberIds), now(), now()],
+  );
   hub.emit(userId, { type: 'roster' });
   return id;
 }
 
 /** Called instead of the agent loop when the user posts in a room. */
-export function dispatchRoomMessage(roomId: string, text: string, enqueue: (botId: string, t: any) => void) {
-  const room = db.prepare('SELECT * FROM bots WHERE id=?').get(roomId) as any;
-  const members = roomMembers(roomId);
+export async function dispatchRoomMessage(roomId: string, text: string, enqueue: (botId: string, t: any) => void) {
+  const room = await db.queryOne<any>('SELECT * FROM bots WHERE id=?', [roomId]);
+  const members = await roomMembers(roomId);
   if (!members.length) {
-    appendRow(roomId, 'notice', { type: 'notice', text: 'This group has no Bots yet.', tone: 'warn' });
+    await appendRow(roomId, 'notice', { type: 'notice', text: 'This group has no Bots yet.', tone: 'warn' });
     return;
   }
   const lower = text.toLowerCase();
   const mentioned = members.filter((m) => lower.includes(`@${m.name.toLowerCase()}`));
   const responders = (mentioned.length ? mentioned : members).slice(0, MAX_RESPONDERS);
-  const recent = (db.prepare("SELECT body FROM rows WHERE bot_id=? AND generation=? AND kind='message' ORDER BY seq DESC LIMIT 12").all(roomId, room.generation) as any[])
+  const recent = (await db.query<any>("SELECT body FROM rows WHERE bot_id=? AND generation=? AND kind='message' ORDER BY seq DESC LIMIT 12", [roomId, room.generation]))
     .reverse()
     .map((r) => {
       const b = JSON.parse(r.body);
@@ -68,13 +72,13 @@ export function dispatchRoomMessage(roomId: string, text: string, enqueue: (botI
   }
 }
 
-export function postToRoom(fromBotId: string, roomName: string, text: string) {
-  const from = db.prepare('SELECT id, user_id, name FROM bots WHERE id=?').get(fromBotId) as any;
-  const room = db.prepare("SELECT * FROM bots WHERE user_id=? AND kind='room' AND lower(name)=lower(?)").get(from.user_id, roomName.trim()) as any;
+export async function postToRoom(fromBotId: string, roomName: string, text: string): Promise<string> {
+  const from = await db.queryOne<any>('SELECT id, user_id, name FROM bots WHERE id=?', [fromBotId]);
+  const room = await db.queryOne<any>("SELECT * FROM bots WHERE user_id=? AND kind='room' AND lower(name)=lower(?)", [from.user_id, roomName.trim()]);
   if (!room) return `No group named "${roomName}".`;
   const members: string[] = room.members ? JSON.parse(room.members) : [];
   if (!members.includes(fromBotId)) return `You're not a member of "${room.name}".`;
-  appendRow(room.id, 'message', { type: 'message', role: 'assistant', text, from: { kind: 'bot', id: from.id, name: from.name } });
-  db.prepare('UPDATE bots SET unread = unread + 1 WHERE id=?').run(room.id);
+  await appendRow(room.id, 'message', { type: 'message', role: 'assistant', text, from: { kind: 'bot', id: from.id, name: from.name } });
+  await db.execute('UPDATE bots SET unread = unread + 1 WHERE id=?', [room.id]);
   return 'Posted to the group.';
 }

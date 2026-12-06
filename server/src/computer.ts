@@ -35,23 +35,23 @@ export async function linkLegacyBoxRoot(computerId: string): Promise<void> {
   } catch { /* retried on the next call */ }
 }
 
-function rowFor(userId: string) {
-  let r = db.prepare('SELECT * FROM computers WHERE user_id=?').get(userId) as any;
+async function rowFor(userId: string) {
+  let r = await db.queryOne<any>('SELECT * FROM computers WHERE user_id=?', [userId]);
   if (!r) {
-    db.prepare("INSERT INTO computers(user_id,status,updated_at) VALUES (?, 'absent', ?)").run(userId, now());
-    r = db.prepare('SELECT * FROM computers WHERE user_id=?').get(userId);
+    await db.execute("INSERT INTO computers(user_id,status,updated_at) VALUES (?, 'absent', ?) ON CONFLICT(user_id) DO NOTHING", [userId, now()]);
+    r = await db.queryOne<any>('SELECT * FROM computers WHERE user_id=?', [userId]);
   }
   return r;
 }
 
-function setStatus(userId: string, status: ComputerState['status'], extra: { orgoId?: string; error?: string | null } = {}) {
-  db.prepare('UPDATE computers SET status=?, orgo_id=COALESCE(?, orgo_id), error=?, updated_at=? WHERE user_id=?').run(status, extra.orgoId ?? null, extra.error ?? null, now(), userId);
-  hub.emit(userId, { type: 'computer', state: computerState(userId) });
+async function setStatus(userId: string, status: ComputerState['status'], extra: { orgoId?: string; error?: string | null } = {}) {
+  await db.execute('UPDATE computers SET status=?, orgo_id=COALESCE(?, orgo_id), error=?, updated_at=? WHERE user_id=?', [status, extra.orgoId ?? null, extra.error ?? null, now(), userId]);
+  hub.emit(userId, { type: 'computer', state: await computerState(userId) });
 }
 
-export function computerState(userId: string): ComputerState {
-  const r = rowFor(userId);
-  const screens = (db.prepare('SELECT bot_id, screen_id FROM screens WHERE user_id=?').all(userId) as any[]).map((s) => ({ botId: s.bot_id, screenId: s.screen_id }));
+export async function computerState(userId: string): Promise<ComputerState> {
+  const r = await rowFor(userId);
+  const screens = (await db.query<any>('SELECT bot_id, screen_id FROM screens WHERE user_id=?', [userId])).map((s) => ({ botId: s.bot_id, screenId: s.screen_id }));
   return { status: r.status, orgoId: r.orgo_id, error: r.error, screens };
 }
 
@@ -83,50 +83,50 @@ export function ensureComputer(userId: string): Promise<string> {
   if (existing) return existing;
   const p = (async () => {
     await suspending.get(userId)?.catch(() => {});
-    const r = rowFor(userId);
+    const r = await rowFor(userId);
     try {
       if (!r.orgo_id) {
         await ensureWorkspace();
-        setStatus(userId, 'creating');
-        const user = db.prepare('SELECT email FROM users WHERE id=?').get(userId) as any;
+        await setStatus(userId, 'creating');
+        const user = await db.queryOne<any>('SELECT email FROM users WHERE id=?', [userId]);
         const name = `teammates-${(user?.email ?? userId).split('@')[0].replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 30)}-${userId.slice(-6)}`;
         const c = await orgo.createComputer(name, `teammates-box-${userId}`);
-        setStatus(userId, mapStatus(c.status), { orgoId: c.id });
+        await setStatus(userId, mapStatus(c.status), { orgoId: c.id });
         await prepareBox(c.id);
-        setStatus(userId, 'running', { orgoId: c.id });
+        await setStatus(userId, 'running', { orgoId: c.id });
         return c.id;
       }
       const c = await orgo.getComputer(r.orgo_id);
       if (c.status === 'running') {
-        if (r.status !== 'running') setStatus(userId, 'running');
+        if (r.status !== 'running') await setStatus(userId, 'running');
         return c.id;
       }
       if (c.status === 'suspended' || c.status === 'suspending' || c.asleep) {
         const t0 = Date.now();
         console.log(`[computer] resume user=${userId} computer=${c.id} (was ${c.status}${c.asleep ? `, asleep in ${c.asleep.where}` : ''})`);
-        setStatus(userId, 'resuming');
+        await setStatus(userId, 'resuming');
         // Let an in-flight suspend settle first; resuming mid-suspend can be rejected.
         for (let i = 0; i < 40 && (await orgo.getComputer(c.id)).status === 'suspending'; i++) await new Promise((res) => setTimeout(res, 3000));
         await orgo.resume(c.id);
         await waitRunning(c.id);
         console.log(`[computer] resumed user=${userId} in ${Math.round((Date.now() - t0) / 1000)}s`);
       } else if (c.status === 'frozen' || c.status === 'stopped' || c.status === 'error') {
-        setStatus(userId, 'starting');
+        await setStatus(userId, 'starting');
         await orgo.start(c.id);
         await waitRunning(c.id);
       } else {
-        setStatus(userId, mapStatus(c.status));
+        await setStatus(userId, mapStatus(c.status));
         await waitRunning(c.id);
       }
-      setStatus(userId, 'running');
+      await setStatus(userId, 'running');
       return c.id;
     } catch (e: any) {
       if (e instanceof OrgoError && e.status === 404) {
         // Computer was deleted out from under us: forget it so the next call recreates it.
-        db.prepare("UPDATE computers SET orgo_id=NULL, status='absent' WHERE user_id=?").run(userId);
-        db.prepare('DELETE FROM screens WHERE user_id=?').run(userId);
+        await db.execute("UPDATE computers SET orgo_id=NULL, status='absent' WHERE user_id=?", [userId]);
+        await db.execute('DELETE FROM screens WHERE user_id=?', [userId]);
       }
-      setStatus(userId, 'error', { error: String(e?.message ?? e) });
+      await setStatus(userId, 'error', { error: String(e?.message ?? e) });
       throw e;
     } finally {
       inflight.delete(userId);
@@ -157,19 +157,19 @@ async function prepareBox(id: string) {
 export async function screenFor(userId: string, botId: string): Promise<{ computerId: string; screenId: string }> {
   const computerId = await ensureComputer(userId);
   await linkLegacyBoxRoot(computerId);
-  const mine = db.prepare('SELECT screen_id FROM screens WHERE bot_id=?').get(botId) as any;
+  const mine = await db.queryOne<any>('SELECT screen_id FROM screens WHERE bot_id=?', [botId]);
   if (mine) {
     try {
       await orgo.getScreen(computerId, mine.screen_id);
-      db.prepare('UPDATE screens SET last_used_at=? WHERE bot_id=?').run(now(), botId);
+      await db.execute('UPDATE screens SET last_used_at=? WHERE bot_id=?', [now(), botId]);
       return { computerId, screenId: mine.screen_id };
     } catch {
-      db.prepare('DELETE FROM screens WHERE bot_id=?').run(botId);
+      await db.execute('DELETE FROM screens WHERE bot_id=?', [botId]);
     }
   }
   // Primary bot uses the box's default screen.
-  const bot = db.prepare('SELECT is_primary FROM bots WHERE id=?').get(botId) as any;
-  const leased = db.prepare('SELECT bot_id, screen_id, last_used_at FROM screens WHERE user_id=? ORDER BY last_used_at ASC').all(userId) as any[];
+  const bot = await db.queryOne<any>('SELECT is_primary FROM bots WHERE id=?', [botId]);
+  const leased = await db.query<any>('SELECT bot_id, screen_id, last_used_at FROM screens WHERE user_id=? ORDER BY last_used_at ASC', [userId]);
   const taken = new Set(leased.map((l) => l.screen_id));
   let screenId: string | null = null;
   if (bot?.is_primary && !taken.has('default')) screenId = 'default';
@@ -182,14 +182,17 @@ export async function screenFor(userId: string, botId: string): Promise<{ comput
       // Evict the least-recently-used idle bot's lease (never one mid-turn), and close its browser
       // so the next bot doesn't inherit another bot's windows. Its Chrome profile stays on disk.
       const victim = leased.find((l) => !getLive(l.bot_id).isRunning && l.screen_id !== 'default') ?? leased.find((l) => l.screen_id !== 'default') ?? leased[0];
-      db.prepare('DELETE FROM screens WHERE bot_id=?').run(victim.bot_id);
+      await db.execute('DELETE FROM screens WHERE bot_id=?', [victim.bot_id]);
       screenId = victim.screen_id;
       try { await orgo.bash(computerId, screenId!, `pkill -f "${chromeProfilePattern(victim.bot_id)}" || true`, 20); } catch { /* best effort */ }
     }
   }
-  db.prepare('INSERT OR REPLACE INTO screens(bot_id,user_id,screen_id,last_used_at) VALUES (?,?,?,?)').run(botId, userId, screenId, now());
+  await db.execute(
+    'INSERT INTO screens(bot_id,user_id,screen_id,last_used_at) VALUES (?,?,?,?) ON CONFLICT(bot_id) DO UPDATE SET user_id=excluded.user_id, screen_id=excluded.screen_id, last_used_at=excluded.last_used_at',
+    [botId, userId, screenId, now()],
+  );
   if (screenId !== 'default') await prepareScreen(computerId, screenId!);
-  hub.emit(userId, { type: 'computer', state: computerState(userId) });
+  hub.emit(userId, { type: 'computer', state: await computerState(userId) });
   return { computerId, screenId: screenId! };
 }
 
@@ -217,17 +220,17 @@ export function suspendComputer(userId: string, reason = 'manual'): Promise<void
   const existing = suspending.get(userId);
   if (existing) return existing;
   const p = (async () => {
-    const r = rowFor(userId);
+    const r = await rowFor(userId);
     if (!r.orgo_id) return;
     console.log(`[computer] suspend user=${userId} computer=${r.orgo_id} reason=${reason}`);
-    setStatus(userId, 'suspending');
+    await setStatus(userId, 'suspending');
     try {
       await orgo.suspend(r.orgo_id);
-      setStatus(userId, 'suspended');
+      await setStatus(userId, 'suspended');
       console.log(`[computer] suspended user=${userId}`);
     } catch (e: any) {
       console.warn(`[computer] suspend failed user=${userId}: ${e?.message ?? e}`);
-      setStatus(userId, 'running', { error: String(e?.message ?? e) });
+      await setStatus(userId, 'running', { error: String(e?.message ?? e) });
       throw e;
     }
   })();
@@ -238,16 +241,16 @@ export function suspendComputer(userId: string, reason = 'manual'): Promise<void
 
 /** Refresh status from Orgo (cheap; used when the UI opens). */
 export async function refreshComputer(userId: string): Promise<ComputerState> {
-  const r = rowFor(userId);
+  const r = await rowFor(userId);
   if (r.orgo_id) {
     try {
       const c = await orgo.getComputer(r.orgo_id);
       const s = mapStatus(c.asleep ? 'suspended' : c.status);
-      if (s !== r.status) setStatus(userId, s);
+      if (s !== r.status) await setStatus(userId, s);
     } catch (e: any) {
       if (e instanceof OrgoError && e.status === 404) {
-        db.prepare("UPDATE computers SET orgo_id=NULL, status='absent' WHERE user_id=?").run(userId);
-        db.prepare('DELETE FROM screens WHERE user_id=?').run(userId);
+        await db.execute("UPDATE computers SET orgo_id=NULL, status='absent' WHERE user_id=?", [userId]);
+        await db.execute('DELETE FROM screens WHERE user_id=?', [userId]);
       }
     }
   }

@@ -21,31 +21,31 @@ export const configApi = new Hono<AuthVars>();
 
 for (const p of ['/bots/*', '/skills/*', '/computer/*']) configApi.use(p, requireUser);
 
-const ownBot = (userId: string, id: string) => {
-  const b = getBotRow(id);
+const ownBot = async (userId: string, id: string) => {
+  const b = await getBotRow(id);
   return b && b.user_id === userId ? b : null;
 };
 
 const toMemory = (m: any): Memory => ({ id: m.id, botId: m.bot_id, text: m.text, createdAt: m.created_at, source: m.source === 'learned' ? 'learned' : 'chat' });
 const toSkill = (s: any): Skill => ({ id: s.id, botId: s.bot_id, name: s.name, description: s.description ?? '', body: s.body, createdAt: s.created_at, updatedAt: s.updated_at ?? s.created_at });
-const listSkills = (botId: string) => (db.prepare('SELECT * FROM skills WHERE bot_id=? ORDER BY created_at ASC').all(botId) as any[]).map(toSkill);
+const listSkills = async (botId: string) => (await db.query<any>('SELECT * FROM skills WHERE bot_id=? ORDER BY created_at ASC', [botId])).map(toSkill);
 
 // ---------- settings bundle ----------
 
-configApi.get('/bots/:id/settings', (c) => {
-  const b = ownBot(c.get('user').id, c.req.param('id'));
+configApi.get('/bots/:id/settings', async (c) => {
+  const b = await ownBot(c.get('user').id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
-  const memories = (db.prepare('SELECT * FROM memories WHERE bot_id=? ORDER BY created_at DESC').all(b.id) as any[]).map(toMemory);
-  const job = db.prepare('SELECT last_consolidated_at, last_result FROM memory_jobs WHERE bot_id=?').get(b.id) as any;
-  const lastCompaction = db.prepare('SELECT method, items_before, items_after, chars_before, chars_after, created_at FROM compactions WHERE bot_id=? ORDER BY id DESC LIMIT 1').get(b.id) as any;
+  const memories = (await db.query<any>('SELECT * FROM memories WHERE bot_id=? ORDER BY created_at DESC', [b.id])).map(toMemory);
+  const job = await db.queryOne<any>('SELECT last_consolidated_at, last_result FROM memory_jobs WHERE bot_id=?', [b.id]);
+  const lastCompaction = await db.queryOne<any>('SELECT method, items_before, items_after, chars_before, chars_after, created_at FROM compactions WHERE bot_id=? ORDER BY id DESC LIMIT 1', [b.id]);
   return c.json({
     memories,
-    skills: listSkills(b.id),
-    routines: listRoutines(b.id),
-    tasks: listTasks(b.id),
+    skills: await listSkills(b.id),
+    routines: await listRoutines(b.id),
+    tasks: await listTasks(b.id),
     memory: {
       lastConsolidatedAt: job?.last_consolidated_at ?? null,
-      historyChars: historySize(b.id, loadHistory(b.id)),
+      historyChars: await historySize(b.id, await loadHistory(b.id)),
       compactAtChars: memoryConfig.compactChars,
       lastCompaction: lastCompaction ?? null,
     },
@@ -70,37 +70,37 @@ function cleanSkill(p: any, partial = false): { name?: string; description?: str
   return out;
 }
 
-configApi.get('/bots/:id/skills', (c) => {
-  const b = ownBot(c.get('user').id, c.req.param('id'));
-  return b ? c.json({ skills: listSkills(b.id) }) : c.json({ error: 'not found' }, 404);
+configApi.get('/bots/:id/skills', async (c) => {
+  const b = await ownBot(c.get('user').id, c.req.param('id'));
+  return b ? c.json({ skills: await listSkills(b.id) }) : c.json({ error: 'not found' }, 404);
 });
 
 configApi.post('/bots/:id/skills', async (c) => {
-  const b = ownBot(c.get('user').id, c.req.param('id'));
+  const b = await ownBot(c.get('user').id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
   const s = cleanSkill(await c.req.json().catch(() => ({})));
   if (typeof s === 'string') return c.json({ error: s }, 400);
   const id = newId('skl');
-  db.prepare('INSERT INTO skills(id,bot_id,name,body,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run(id, b.id, s.name, s.body, s.description ?? '', now(), now());
-  return c.json({ skill: toSkill(db.prepare('SELECT * FROM skills WHERE id=?').get(id)) });
+  await db.execute('INSERT INTO skills(id,bot_id,name,body,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?)', [id, b.id, s.name, s.body, s.description ?? '', now(), now()]);
+  return c.json({ skill: toSkill(await db.queryOne<any>('SELECT * FROM skills WHERE id=?', [id])) });
 });
 
 const ownSkill = (userId: string, id: string) =>
-  db.prepare('SELECT s.* FROM skills s JOIN bots b ON b.id=s.bot_id WHERE s.id=? AND b.user_id=?').get(id, userId) as any;
+  db.queryOne<any>('SELECT s.* FROM skills s JOIN bots b ON b.id=s.bot_id WHERE s.id=? AND b.user_id=?', [id, userId]);
 
 configApi.patch('/skills/:id', async (c) => {
-  const cur = ownSkill(c.get('user').id, c.req.param('id'));
+  const cur = await ownSkill(c.get('user').id, c.req.param('id'));
   if (!cur) return c.json({ error: 'not found' }, 404);
   const s = cleanSkill(await c.req.json().catch(() => ({})), true);
   if (typeof s === 'string') return c.json({ error: s }, 400);
-  db.prepare('UPDATE skills SET name=?, body=?, description=?, updated_at=? WHERE id=?').run(s.name ?? cur.name, s.body ?? cur.body, s.description ?? cur.description ?? '', now(), cur.id);
-  return c.json({ skill: toSkill(db.prepare('SELECT * FROM skills WHERE id=?').get(cur.id)) });
+  await db.execute('UPDATE skills SET name=?, body=?, description=?, updated_at=? WHERE id=?', [s.name ?? cur.name, s.body ?? cur.body, s.description ?? cur.description ?? '', now(), cur.id]);
+  return c.json({ skill: toSkill(await db.queryOne<any>('SELECT * FROM skills WHERE id=?', [cur.id])) });
 });
 
-configApi.delete('/skills/:id', (c) => {
-  const cur = ownSkill(c.get('user').id, c.req.param('id'));
+configApi.delete('/skills/:id', async (c) => {
+  const cur = await ownSkill(c.get('user').id, c.req.param('id'));
   if (!cur) return c.json({ error: 'not found' }, 404);
-  db.prepare('DELETE FROM skills WHERE id=?').run(cur.id);
+  await db.execute('DELETE FROM skills WHERE id=?', [cur.id]);
   return c.json({ ok: true });
 });
 
@@ -108,7 +108,7 @@ configApi.delete('/skills/:id', (c) => {
 
 /** Run consolidation now instead of waiting for the idle window. */
 configApi.post('/bots/:id/memories/consolidate', async (c) => {
-  const b = ownBot(c.get('user').id, c.req.param('id'));
+  const b = await ownBot(c.get('user').id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
   try {
     return c.json(await consolidateBot(b.id));
@@ -119,11 +119,11 @@ configApi.post('/bots/:id/memories/consolidate', async (c) => {
 
 /** Compact the stored history now (inside the bot's queue). `force` compacts even under the threshold. */
 configApi.post('/bots/:id/compact', async (c) => {
-  const b = ownBot(c.get('user').id, c.req.param('id'));
+  const b = await ownBot(c.get('user').id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
   const force = c.req.query('force') === '1';
-  const before = loadHistory(b.id).length;
-  const after = await runInBotQueue(b.id, async () => (await maybeCompact(b.id, loadHistory(b.id), { force })).length);
+  const before = (await loadHistory(b.id)).length;
+  const after = await runInBotQueue(b.id, async () => (await maybeCompact(b.id, await loadHistory(b.id), { force })).length);
   return c.json({ itemsBefore: before, itemsAfter: after, compacted: after !== before });
 });
 
@@ -156,19 +156,19 @@ export function parseLs(out: string): LibraryFile[] {
 
 /** The bot's computer id if it is awake (or `wake` is set), plus the bot's leased screen if it has one. */
 async function boxFor(userId: string, botId: string, wake: boolean): Promise<{ computerId: string; screenId?: string } | null> {
-  const comp = db.prepare('SELECT orgo_id, status FROM computers WHERE user_id=?').get(userId) as any;
+  const comp = await db.queryOne<any>('SELECT orgo_id, status FROM computers WHERE user_id=?', [userId]);
   let computerId: string | null = comp?.status === 'running' ? comp.orgo_id : null;
   if (!computerId && wake) computerId = await ensureComputer(userId);
   if (!computerId) return null;
   await linkLegacyBoxRoot(computerId);
   // Use the bot's own screen when it has one; never lease (and evict) a screen just to list files.
-  const scr = db.prepare('SELECT screen_id FROM screens WHERE bot_id=?').get(botId) as any;
+  const scr = await db.queryOne<any>('SELECT screen_id FROM screens WHERE bot_id=?', [botId]);
   return { computerId, screenId: scr?.screen_id };
 }
 
 configApi.get('/bots/:id/files', async (c) => {
   const user = c.get('user');
-  const b = ownBot(user.id, c.req.param('id'));
+  const b = await ownBot(user.id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
   const rel = safeRel(c.req.query('path'));
   if (rel === null) return c.json({ error: 'bad path' }, 400);
@@ -186,7 +186,7 @@ configApi.get('/bots/:id/files', async (c) => {
 
 configApi.post('/bots/:id/files/download', async (c) => {
   const user = c.get('user');
-  const b = ownBot(user.id, c.req.param('id'));
+  const b = await ownBot(user.id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
   const { path } = await c.req.json<{ path: string }>().catch(() => ({ path: '' }));
   const rel = safeRel(path);
@@ -205,11 +205,11 @@ configApi.post('/bots/:id/files/download', async (c) => {
 
 // ---------- computer: screens, reset, hibernation ----------
 
-configApi.get('/computer/details', (c) => {
+configApi.get('/computer/details', async (c) => {
   const userId = c.get('user').id;
-  const leases = db.prepare('SELECT bot_id, screen_id, last_used_at FROM screens WHERE user_id=? ORDER BY last_used_at DESC').all(userId) as any[];
+  const leases = await db.query<any>('SELECT bot_id, screen_id, last_used_at FROM screens WHERE user_id=? ORDER BY last_used_at DESC', [userId]);
   return c.json({
-    computer: computerState(userId),
+    computer: await computerState(userId),
     screens: leases.map((l) => ({ botId: l.bot_id, screenId: l.screen_id, lastUsedAt: l.last_used_at })),
     hibernation: { idleMinutes: idleConfig.idleMin, viewers: viewerCount(userId), dryRun: idleConfig.dryRun },
   });
@@ -218,11 +218,11 @@ configApi.get('/computer/details', (c) => {
 /** Give a bot a clean screen: close its windows (default screen) or destroy its extra screen so a fresh one is made next time. */
 configApi.post('/bots/:id/screen/reset', async (c) => {
   const user = c.get('user');
-  const b = ownBot(user.id, c.req.param('id'));
+  const b = await ownBot(user.id, c.req.param('id'));
   if (!b) return c.json({ error: 'not found' }, 404);
-  const lease = db.prepare('SELECT screen_id FROM screens WHERE bot_id=?').get(b.id) as any;
+  const lease = await db.queryOne<any>('SELECT screen_id FROM screens WHERE bot_id=?', [b.id]);
   if (!lease) return c.json({ ok: true, note: 'no screen yet' });
-  const comp = db.prepare("SELECT orgo_id FROM computers WHERE user_id=? AND status='running'").get(user.id) as any;
+  const comp = await db.queryOne<any>("SELECT orgo_id FROM computers WHERE user_id=? AND status='running'", [user.id]);
   if (!comp?.orgo_id) return c.json({ error: 'Wake the computer first' }, 409);
   const profile = `${BOX_ROOT}/profiles/${b.id}`;
   try {
@@ -230,10 +230,10 @@ configApi.post('/bots/:id/screen/reset', async (c) => {
     await orgo.bash(comp.orgo_id, undefined, `pkill -f ${shq(chromeProfilePattern(b.id))}; rm -f ${shq(profile)}/Singleton*; echo ok`, 30).catch(() => null);
     if (lease.screen_id !== 'default') {
       await orgo.deleteScreen(comp.orgo_id, lease.screen_id).catch((e) => console.warn('[computer] delete screen', e?.message));
-      db.prepare('DELETE FROM screens WHERE bot_id=?').run(b.id);
+      await db.execute('DELETE FROM screens WHERE bot_id=?', [b.id]);
     }
     console.log(`[computer] reset screen ${lease.screen_id} for bot ${b.id}`);
-    hub.emit(user.id, { type: 'computer', state: computerState(user.id) });
+    hub.emit(user.id, { type: 'computer', state: await computerState(user.id) });
     return c.json({ ok: true, screenId: lease.screen_id });
   } catch (e: any) {
     return c.json({ error: String(e?.message ?? e).slice(0, 300) }, 502);

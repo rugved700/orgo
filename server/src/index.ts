@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Server } from 'node:http';
 import { appEnv, env } from './env.js';
+import { db, initDb } from './db.js';
 import { api } from './routes.js';
 import { attachVncRelay } from './vnc.js';
 import { initRoutines } from './routines.js';
@@ -23,13 +24,27 @@ import { startIdleWatcher } from './idle.js';
 import { startMemoryConsolidation } from './agent/memory.js';
 
 if (!desSelfTest()) throw new Error('DES self-test failed');
+await initDb();
 initSubagents();
 initRooms();
 
 const app = new Hono();
 // Cookie auth: reject cross-origin form/text POSTs (JSON requests already need a CORS preflight, which we never allow).
 app.use('/api/*', csrf({ origin: env.trustedOrigins }));
-app.get('/api/health', (c) => c.json({ ok: true, model: env.nvidiaModel }));
+app.get('/api/health', async (c) => {
+  let dbOk = false;
+  try {
+    await db.queryOne('SELECT 1');
+    dbOk = true;
+  } catch { /* ignore */ }
+  return c.json({
+    ok: dbOk,
+    db: dbOk ? 'postgres' : 'error',
+    aiGateway: Boolean(env.neonAiGatewayToken && env.neonAiGatewayBaseUrl),
+    objectStorage: Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY && env.awsEndpointUrlS3),
+    model: env.neonAiGatewayToken && env.neonAiGatewayBaseUrl ? env.neonAiGatewayModel : env.nvidiaModel,
+  });
+});
 app.route('/api/checkins', checkinsApi);
 app.route('/api/rooms', roomsApi);
 app.route('/api', api);
@@ -48,9 +63,9 @@ if (env.devLoginRequested && !env.devLogin) console.warn('[auth] DEV_LOGIN=1 ign
 attachVncRelay(server as unknown as Server);
 // TEAMMATES_NO_SCHEDULER=1 for extra dev/test servers sharing a database copy, so routines and triggers don't fire twice.
 if (appEnv('NO_SCHEDULER') !== '1') {
-  initRoutines(enqueue);
+  await initRoutines(enqueue);
   void initTriggers(enqueue);
-initProactive(enqueue);
+  await initProactive(enqueue);
 } else console.log('[teammates] scheduler disabled (TEAMMATES_NO_SCHEDULER=1)');
 startIdleWatcher();
 startMemoryConsolidation();

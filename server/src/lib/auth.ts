@@ -12,29 +12,30 @@ const TTL_MS = 30 * 24 * 3600 * 1000;
 
 export type AuthVars = { Variables: { user: User } };
 
-export function createSession(c: Context, userId: string) {
+export async function createSession(c: Context, userId: string) {
   const t = token();
-  db.prepare('INSERT INTO auth_sessions(token,user_id,created_at,expires_at) VALUES (?,?,?,?)').run(t, userId, now(), now() + TTL_MS);
+  await db.execute('INSERT INTO auth_sessions(token,user_id,created_at,expires_at) VALUES (?,?,?,?)', [t, userId, now(), now() + TTL_MS]);
   setCookie(c, COOKIE, t, { httpOnly: true, secure: env.secureCookies, sameSite: 'Lax', path: '/', maxAge: TTL_MS / 1000 });
 }
 
-export function destroySession(c: Context) {
+export async function destroySession(c: Context) {
   for (const name of [COOKIE, LEGACY_COOKIE]) {
     const t = getCookie(c, name);
-    if (t) db.prepare('DELETE FROM auth_sessions WHERE token=?').run(t);
+    if (t) await db.execute('DELETE FROM auth_sessions WHERE token=?', [t]);
     deleteCookie(c, name, { path: '/' });
   }
 }
 
-export function userFromToken(t: string | undefined): User | null {
+export async function userFromToken(t: string | undefined): Promise<User | null> {
   if (!t) return null;
-  const r = db
-    .prepare('SELECT u.* FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?')
-    .get(t, now()) as any;
+  const r = await db.queryOne<any>(
+    'SELECT u.* FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?',
+    [t, now()],
+  );
   return r ? { id: r.id, email: r.email, name: r.name, avatarUrl: r.avatar_url } : null;
 }
 
-export function userFromCookieHeader(cookieHeader: string | undefined): User | null {
+export async function userFromCookieHeader(cookieHeader: string | undefined): Promise<User | null> {
   const parts = cookieHeader?.split(/;\s*/) ?? [];
   for (const name of [COOKIE, LEGACY_COOKIE]) {
     const m = parts.find((p) => p.startsWith(`${name}=`));
@@ -44,7 +45,7 @@ export function userFromCookieHeader(cookieHeader: string | undefined): User | n
 }
 
 export const requireUser: MiddlewareHandler<AuthVars> = async (c, next) => {
-  const u = userFromToken(getCookie(c, COOKIE) ?? getCookie(c, LEGACY_COOKIE));
+  const u = await userFromToken(getCookie(c, COOKIE) ?? getCookie(c, LEGACY_COOKIE));
   if (!u) return c.json({ error: 'unauthenticated' }, 401);
   c.set('user', u);
   await next();

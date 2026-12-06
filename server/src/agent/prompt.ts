@@ -4,16 +4,16 @@ import { connectedToolkits } from '../composio.js';
 import { memoriesForPrompt } from './memory.js';
 
 export async function systemPrompt(userId: string, botId: string): Promise<string> {
-  const bot = getBotRow(botId);
-  const user = db.prepare('SELECT * FROM users WHERE id=?').get(userId) as any;
-  const team = (db.prepare('SELECT name, label, is_primary FROM bots WHERE user_id=? AND id<>? AND COALESCE(hidden,0)=0').all(userId, botId) as any[])
+  const bot = await getBotRow(botId);
+  const user = await db.queryOne<any>('SELECT * FROM users WHERE id=?', [userId]);
+  const team = (await db.query<any>('SELECT name, label, is_primary FROM bots WHERE user_id=? AND id<>? AND COALESCE(hidden,0)=0', [userId, botId]))
     .map((b) => `- ${b.name}${b.label ? ` (${b.label})` : ''}${b.is_primary ? ' [primary Bot]' : ''}`)
     .join('\n');
   // Bounded: most relevant to the last few user messages, then most recent, within a character budget.
-  const mem = memoriesForPrompt(botId);
+  const mem = await memoriesForPrompt(botId);
   const memories = mem.lines.length ? mem.lines.join('\n') + (mem.omitted ? `\n(${mem.omitted} older memories not shown; use recall to search them.)` : '') : '';
-  const skills = (db.prepare('SELECT name, body FROM skills WHERE bot_id=?').all(botId) as any[]).map((s) => `### ${s.name}\n${s.body}`).join('\n\n');
-  const routines = listRoutines(botId).map((r) => `- ${r.name} (${r.id}): ${r.enabled ? r.description : 'paused'}; ${r.prompt.slice(0, 120)}`).join('\n');
+  const skills = (await db.query<any>('SELECT name, body FROM skills WHERE bot_id=?', [botId])).map((s) => `### ${s.name}\n${s.body}`).join('\n\n');
+  const routines = (await listRoutines(botId)).map((r) => `- ${r.name} (${r.id}): ${r.enabled ? r.description : 'paused'}; ${r.prompt.slice(0, 120)}`).join('\n');
   let apps = '';
   try { apps = [...(await connectedToolkits(userId))].join(', '); } catch { apps = '(unavailable)'; }
 
@@ -33,6 +33,7 @@ ${bot.mode === 'teammate' ? 'You are a team Bot shared with teammates.' : 'You a
 - Write like a sharp colleague texting: short, warm, direct. No headings for simple replies. Use markdown lists or tables only when they genuinely help.
 - Never claim something is done unless a tool result shows it is done. Never invent facts.
 - Don't narrate tool use step by step; report outcomes.
+- Never end a turn by announcing what you are about to do ("Let me...", "I'll now...") without calling the tool in that same response. Always invoke the next tool immediately until the task is actually finished or blocked.
 
 ## Context
 - Current time: ${new Date().toISOString()}
