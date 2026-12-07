@@ -34,6 +34,8 @@ interface State {
   loadRoutines(id: string): Promise<void>;
   loadComputer(): Promise<void>;
   upsertRows(botId: string, generation: number, rows: Row[]): void;
+  addOptimisticMessage(botId: string, text: string): number;
+  removeRow(botId: string, seq: number): void;
   handleEvent(ev: ServerEvent): void;
   setModal(m: ModalKind): void;
   set(p: Partial<State>): void;
@@ -129,6 +131,38 @@ export const useStore = create<State>((set, get) => ({
         if (!cur || r.updatedSeq >= cur.updatedSeq) bySeq[r.seq] = r;
       }
       return { transcripts: { ...s.transcripts, [botId]: { ...base, generation, bySeq } } };
+    });
+  },
+
+  addOptimisticMessage(botId, text) {
+    let tempSeq = 1.5;
+    set((s) => {
+      const prev = s.transcripts[botId];
+      const generation = prev?.generation ?? 1;
+      const bySeq = { ...(prev?.bySeq ?? {}) };
+      const maxSeq = Math.max(0, ...Object.values(bySeq).map((r) => r.seq).filter(Number.isFinite));
+      tempSeq = Math.floor(maxSeq) + 0.5;
+      bySeq[tempSeq] = {
+        botId,
+        generation,
+        seq: tempSeq,
+        updatedSeq: 0,
+        kind: 'message',
+        body: { type: 'message', role: 'user', text },
+        createdAt: Date.now(),
+      };
+      return { transcripts: { ...s.transcripts, [botId]: { generation, bySeq, loaded: prev?.loaded ?? true } } };
+    });
+    return tempSeq;
+  },
+
+  removeRow(botId, seq) {
+    set((s) => {
+      const prev = s.transcripts[botId];
+      if (!prev || !(seq in prev.bySeq)) return {};
+      const bySeq = { ...prev.bySeq };
+      delete bySeq[seq];
+      return { transcripts: { ...s.transcripts, [botId]: { ...prev, bySeq } } };
     });
   },
 

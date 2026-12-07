@@ -15,7 +15,7 @@ const MAX_SCREENS = 4;
 const inflight = new Map<string, Promise<string>>();
 
 /** Per-bot Chrome profiles and Library files live under this directory on the box. */
-export const BOX_ROOT = '/root/teammates';
+export const BOX_ROOT = '/home/user/teammates';
 /**
  * pgrep/pkill pattern for a bot's Chrome processes, whichever box root they were started under.
  * "profile[s]" keeps the pattern from matching the shell command that contains it.
@@ -157,43 +157,13 @@ async function prepareBox(id: string) {
 export async function screenFor(userId: string, botId: string): Promise<{ computerId: string; screenId: string }> {
   const computerId = await ensureComputer(userId);
   await linkLegacyBoxRoot(computerId);
-  const mine = await db.queryOne<any>('SELECT screen_id FROM screens WHERE bot_id=?', [botId]);
-  if (mine) {
-    try {
-      await orgo.getScreen(computerId, mine.screen_id);
-      await db.execute('UPDATE screens SET last_used_at=? WHERE bot_id=?', [now(), botId]);
-      return { computerId, screenId: mine.screen_id };
-    } catch {
-      await db.execute('DELETE FROM screens WHERE bot_id=?', [botId]);
-    }
-  }
-  // Primary bot uses the box's default screen.
-  const bot = await db.queryOne<any>('SELECT is_primary FROM bots WHERE id=?', [botId]);
-  const leased = await db.query<any>('SELECT bot_id, screen_id, last_used_at FROM screens WHERE user_id=? ORDER BY last_used_at ASC', [userId]);
-  const taken = new Set(leased.map((l) => l.screen_id));
-  let screenId: string | null = null;
-  if (bot?.is_primary && !taken.has('default')) screenId = 'default';
-  if (!screenId) {
-    const existing = await orgo.listScreens(computerId);
-    const free = existing.find((s) => !taken.has(s.id) && (s.id !== 'default' || !leased.length));
-    if (free) screenId = free.id;
-    else if (existing.length < MAX_SCREENS) screenId = (await orgo.createScreen(computerId)).id;
-    else {
-      // Evict the least-recently-used idle bot's lease (never one mid-turn), and close its browser
-      // so the next bot doesn't inherit another bot's windows. Its Chrome profile stays on disk.
-      const victim = leased.find((l) => !getLive(l.bot_id).isRunning && l.screen_id !== 'default') ?? leased.find((l) => l.screen_id !== 'default') ?? leased[0];
-      await db.execute('DELETE FROM screens WHERE bot_id=?', [victim.bot_id]);
-      screenId = victim.screen_id;
-      try { await orgo.bash(computerId, screenId!, `pkill -f "${chromeProfilePattern(victim.bot_id)}" || true`, 20); } catch { /* best effort */ }
-    }
-  }
+  const screenId = 'default';
   await db.execute(
     'INSERT INTO screens(bot_id,user_id,screen_id,last_used_at) VALUES (?,?,?,?) ON CONFLICT(bot_id) DO UPDATE SET user_id=excluded.user_id, screen_id=excluded.screen_id, last_used_at=excluded.last_used_at',
     [botId, userId, screenId, now()],
   );
-  if (screenId !== 'default') await prepareScreen(computerId, screenId!);
   hub.emit(userId, { type: 'computer', state: await computerState(userId) });
-  return { computerId, screenId: screenId! };
+  return { computerId, screenId };
 }
 
 /** Orgo's extra screens start as a bare X display (black); give them the normal desktop and wallpaper. */

@@ -99,12 +99,28 @@ export function toChatMessages(systemText: string, items: any[]): ChatCompletion
     }
     if (it.type === 'function_call_output') {
       flushToolCalls();
-      const text = typeof it.output === 'string'
-        ? it.output
-        : Array.isArray(it.output)
-          ? it.output.map((p: any) => (p?.type === 'input_image' ? '[screenshot]' : p?.text ?? '')).join('\n')
-          : String(it.output ?? '');
+      const images: any[] = [];
+      let text = '';
+      if (typeof it.output === 'string') {
+        text = it.output;
+      } else if (Array.isArray(it.output)) {
+        const textParts: string[] = [];
+        for (const p of it.output) {
+          if (p?.type === 'input_image' && p.image_url) {
+            images.push({ type: 'image_url', image_url: { url: p.image_url } });
+            textParts.push('[screenshot attached in next user message]');
+          } else if (p?.text) {
+            textParts.push(p.text);
+          }
+        }
+        text = textParts.join('\n') || 'ok';
+      } else {
+        text = String(it.output ?? '');
+      }
       messages.push({ role: 'tool', tool_call_id: it.call_id, content: text });
+      if (images.length) {
+        messages.push({ role: 'user', content: [{ type: 'text', text: 'Current screen screenshot:' }, ...images] });
+      }
       continue;
     }
     if (it.role === 'user' || it.role === 'assistant' || it.role === 'system') {

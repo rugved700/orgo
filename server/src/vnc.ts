@@ -169,10 +169,9 @@ async function relay(client: WebSocket, userId: string, botId: string, mode: 'wa
   viewerOpened(userId); // keeps the computer awake while someone is watching (see idle.ts)
 
   try {
-    const { computerId, screenId } = await screenFor(userId, botId);
-    const { password } = await orgo.vncPassword(computerId);
-    const upUrl = `wss://www.orgo.ai/desktops/${computerId}/ws/websockify?token=${encodeURIComponent(password)}${screenId !== 'default' ? `&screen=${encodeURIComponent(screenId)}` : ''}`;
-    upstream = new WebSocket(upUrl, ['binary']);
+    const { computerId } = await screenFor(userId, botId);
+    const { url: upUrl, headers } = await orgo.vncTarget(computerId);
+    upstream = new WebSocket(upUrl, ['binary'], { headers });
     upstream.on('message', (data: Buffer) => {
       if (!piping) return fromUp.push(Buffer.from(data));
       if (client.readyState === WebSocket.OPEN) client.send(data);
@@ -181,7 +180,7 @@ async function relay(client: WebSocket, userId: string, botId: string, mode: 'wa
     upstream.on('error', (e) => { fromUp.close(e as Error); closeAll(1011, String(e)); });
     await new Promise<void>((res, rej) => { upstream!.once('open', () => res()); upstream!.once('error', rej); });
 
-    const serverInit = await upstreamHandshake(fromUp, (b) => upstream!.send(b), password);
+    const serverInit = await upstreamHandshake(fromUp, (b) => upstream!.send(b), '');
     await browserHandshake(fromClient, (b) => client.send(b), serverInit);
     // Flush anything that arrived during the handshake, then switch to piping.
     piping = true;

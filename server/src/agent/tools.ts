@@ -140,7 +140,7 @@ export const TOOLS: ToolDef[] = [
     impl: async (a, ctx) => {
       const url = String(a.url).replace(/'/g, '%27');
       await onScreen(ctx, (c, s) => {
-        const display = s === 'default' ? ':99' : `:${s.replace('screen-', '')}`;
+        const display = s === 'default' ? ':0' : `:${s.replace('screen-', '')}`;
         const profile = `${BOX_ROOT}/profiles/${ctx.botId}`;
         // Reuse the bot's running Chrome if present (opens a new tab), else start one detached.
         return orgo.bash(

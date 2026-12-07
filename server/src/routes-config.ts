@@ -191,12 +191,41 @@ configApi.post('/bots/:id/files/download', async (c) => {
   const { path } = await c.req.json<{ path: string }>().catch(() => ({ path: '' }));
   const rel = safeRel(path);
   if (!rel) return c.json({ error: 'bad path' }, 400);
+  const box = await boxFor(user.id, b.id, true);
+  if (!box) return c.json({ error: 'computer unavailable' }, 409);
+  return c.json({ url: `/api/bots/${b.id}/files/raw?path=${encodeURIComponent(rel)}` });
+});
+
+configApi.get('/bots/:id/files/raw', async (c) => {
+  const user = c.get('user');
+  const b = await ownBot(user.id, c.req.param('id'));
+  if (!b) return c.json({ error: 'not found' }, 404);
+  const rel = safeRel(c.req.query('path'));
+  if (!rel) return c.json({ error: 'bad path' }, 400);
   try {
     const box = await boxFor(user.id, b.id, true);
     if (!box) return c.json({ error: 'computer unavailable' }, 409);
-    const r: any = await orgo.exportFile(box.computerId, `${LIB_ROOT}/${b.id}/${rel}`);
-    const url = r?.url ?? r?.file?.url ?? r?.download_url;
-    if (!url) return c.json({ error: 'export returned no link' }, 502);
+    const bytes = await orgo.readFile(box.computerId, `${LIB_ROOT}/${b.id}/${rel}`);
+    const filename = rel.split('/').pop() || 'file';
+    return c.body(Buffer.from(bytes), 200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${filename.replace(/"/g, '')}"`,
+      'Cache-Control': 'no-store',
+    });
+  } catch (e: any) {
+    return c.json({ error: String(e?.message ?? e).slice(0, 300) }, 502);
+  }
+});
+
+configApi.get('/bots/:id/stream-url', async (c) => {
+  const user = c.get('user');
+  const b = await ownBot(user.id, c.req.param('id'));
+  if (!b) return c.json({ error: 'not found' }, 404);
+  const viewOnly = c.req.query('mode') !== 'control';
+  try {
+    const box = await boxFor(user.id, b.id, true);
+    if (!box) return c.json({ error: 'computer unavailable' }, 409);
+    const url = await orgo.streamUrl(box.computerId, viewOnly);
     return c.json({ url });
   } catch (e: any) {
     return c.json({ error: String(e?.message ?? e).slice(0, 300) }, 502);

@@ -34,8 +34,8 @@ export const env = {
   serverUrl,
   nvidiaApiKey: process.env.NVIDIA_API_KEY ?? '',
   nvidiaBaseUrl: process.env.NVIDIA_BASE_URL ?? 'https://integrate.api.nvidia.com/v1',
-  nvidiaModel: process.env.NVIDIA_MODEL ?? 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  nvidiaFallbackModel: process.env.NVIDIA_FALLBACK_MODEL ?? 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  nvidiaModel: process.env.NVIDIA_MODEL ?? 'nvidia/nemotron-3.5-bolt-e4b',
+  nvidiaFallbackModel: process.env.NVIDIA_FALLBACK_MODEL ?? 'minimaxai/minimax-m3.1-flash',
   neonAiGatewayToken: process.env.NEON_AI_GATEWAY_TOKEN ?? '',
   neonAiGatewayBaseUrl: process.env.NEON_AI_GATEWAY_BASE_URL ?? '',
   neonAiGatewayModel: process.env.NEON_AI_GATEWAY_MODEL ?? 'gpt-5-mini',
@@ -48,7 +48,8 @@ export const env = {
   xaiKey: process.env.XAI_API_KEY ?? '',
   xaiModel: process.env.XAI_MODEL ?? 'grok-4.7',
   composioKey: req('COMPOSIO_API_KEY'),
-  orgoKey: req('ORGO_API_KEY'),
+  e2bApiKey: req('E2B_API_KEY'),
+  orgoKey: process.env.ORGO_API_KEY ?? '',
   /** Orgo workspace that holds every user's box. */
   orgoWorkspaceId: process.env.ORGO_WORKSPACE_ID ?? '',
   /** Orgo box size for new users. */

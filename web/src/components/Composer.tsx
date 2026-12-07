@@ -42,11 +42,17 @@ export function Composer({ bot, running }: { bot: Bot; running: boolean }) {
     const t = text.trim();
     if (!t || sending) return;
     setSending(true); setError(null);
+    setText('');
+    drafts.delete(bot.id);
+    const st = useStore.getState();
+    const tempSeq = st.addOptimisticMessage(bot.id, t);
     try {
-      await api.send(bot.id, t);
-      setText('');
-      drafts.delete(bot.id);
+      const { row } = await api.send(bot.id, t);
+      st.removeRow(bot.id, tempSeq);
+      st.upsertRows(bot.id, row.generation, [row]);
     } catch (e) {
+      st.removeRow(bot.id, tempSeq);
+      setText(t);
       setError((e as Error).message || 'Message failed to send');
     } finally {
       setSending(false);

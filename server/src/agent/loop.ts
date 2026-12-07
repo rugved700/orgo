@@ -262,6 +262,13 @@ async function finishPending(ctx: ToolCtx, st: PendingState, _reason: string) {
 
 // ---------- model call with streaming into a message row ----------
 
+function stripThoughtChannels(raw: string): string {
+  return raw
+    .replace(/<\|channel>thought[\s\S]*?<channel\|>/g, '')
+    .replace(/<\|channel>thought[\s\S]*$/g, '')
+    .trimStart();
+}
+
 async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promise<{ output: any[] }> {
   const { botId, userId } = ctx;
   // Runs inside the bot's serial queue, so compaction can't race a turn.
@@ -284,13 +291,13 @@ async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promi
   }
 
   let msgSeq: number | null = null;
-  let text = '';
+  let rawText = '';
   let lastFlush = 0;
   let promptTokens = 0;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
 
-  const flush = async (streaming: boolean) => {
-    const b: MessageBody = { type: 'message', role: 'assistant', text, streaming };
+  const flush = async (streaming: boolean, visible: string) => {
+    const b: MessageBody = { type: 'message', role: 'assistant', text: visible, streaming };
     if (msgSeq === null) msgSeq = (await appendRow(botId, 'message', b)).seq;
     else await updateRow(botId, msgSeq, b);
     lastFlush = Date.now();
@@ -302,9 +309,12 @@ async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promi
     if (!delta) continue;
 
     if (delta.content) {
-      if (msgSeq === null) await setLive(botId, { activity: { kind: 'working', since: now() } });
-      text += delta.content;
-      if (msgSeq === null || Date.now() - lastFlush > 120) await flush(true);
+      rawText += delta.content;
+      const visible = stripThoughtChannels(rawText);
+      if (visible) {
+        if (msgSeq === null) await setLive(botId, { activity: { kind: 'working', since: now() } });
+        if (msgSeq === null || Date.now() - lastFlush > 120) await flush(true, visible);
+      }
     }
 
     if (Array.isArray(delta.tool_calls)) {
@@ -319,6 +329,7 @@ async function callModel(ctx: ToolCtx, tools: any[], signal: AbortSignal): Promi
     }
   }
 
+  const text = stripThoughtChannels(rawText).trim();
   if (msgSeq !== null) {
     await updateRow(botId, msgSeq, { type: 'message', role: 'assistant', text, streaming: false });
     await db.execute('UPDATE bots SET unread = unread + 1 WHERE id=?', [botId]);
